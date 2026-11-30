@@ -1,13 +1,9 @@
-# Render Blueprint — deploys the agent server as a free Docker web service.
-# The three secrets are sync:false — Render prompts for their values in the
-# dashboard at deploy time; they are never stored in this repo.
 services:
   - type: web
     name: e2b-agent
     env: docker
     plan: free
-    dockerfilePath: ./web/Dockerfile
-    dockerContext: ./web
+    dockerfilePath: ./Dockerfile
     healthCheckPath: /health
     envVars:
       - key: E2B_API_KEY
