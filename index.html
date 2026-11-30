@@ -1,0 +1,77 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>E2B Agent — Test Chat</title>
+<style>
+  body { font-family: system-ui, sans-serif; max-width: 760px; margin: 2rem auto; padding: 0 1rem; }
+  #log { border: 1px solid #ddd; border-radius: 8px; padding: 1rem; min-height: 300px; overflow-y: auto; }
+  .msg { margin: 0.75rem 0; white-space: pre-wrap; }
+  .user { font-weight: 600; }
+  .trail { color: #666; font-size: 0.85em; white-space: pre-wrap; }
+  form { display: flex; gap: 0.5rem; margin-top: 1rem; }
+  input[type=text] { flex: 1; padding: 0.5rem; }
+  select, button { padding: 0.5rem; }
+</style>
+</head>
+<body>
+<h1>E2B Agent — Test Chat</h1>
+<div id="log"></div>
+<form id="chat-form">
+  <select id="model">
+    <option value="meta/muse-wonder" selected>Meta: Muse Wonder</option>
+    <option value="openai/gpt-4o-mini">GPT-4o Mini</option>
+    <option value="google/gemini-flash-1.5">Gemini Flash</option>
+    <option value="deepseek/deepseek-chat">DeepSeek</option>
+    <option value="meta-llama/llama-3.3-70b-instruct:free">Llama 3.3 70B (free)</option>
+    <option value="anthropic/claude-sonnet-4">Claude Sonnet 4</option>
+  </select>
+  <input type="text" id="message" placeholder="Type a task for the agent…" autocomplete="off">
+  <button type="submit" id="send">Send</button>
+</form>
+<script>
+  let sessionId = null;
+  const log = document.getElementById('log');
+  function add(text, cls) {
+    const div = document.createElement('div');
+    div.className = 'msg ' + (cls || '');
+    div.textContent = text;
+    log.appendChild(div);
+    log.scrollTop = log.scrollHeight;
+    return div;
+  }
+  document.getElementById('chat-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const input = document.getElementById('message');
+    const message = input.value.trim();
+    if (!message) return;
+    input.value = '';
+    add('You: ' + message, 'user');
+    const btn = document.getElementById('send');
+    btn.disabled = true;
+    try {
+      const resp = await fetch('/api/chat', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ message, session_id: sessionId, model: document.getElementById('model').value })
+      });
+      const data = await resp.json();
+      if (!resp.ok) {
+        add('Error (' + resp.status + '): ' + (data.detail || JSON.stringify(data)));
+      } else {
+        sessionId = data.session_id;
+        if (data.trail && data.trail.length) {
+          add('⚙️ ' + data.trail.map(t => t.tool + '(' + JSON.stringify(t.arguments).slice(0, 120) + ')').join('\n⚙️ '), 'trail');
+        }
+        add('Agent: ' + data.reply);
+      }
+    } catch (err) {
+      add('Network error: ' + err.message);
+    } finally {
+      btn.disabled = false;
+    }
+  });
+</script>
+</body>
+</html>

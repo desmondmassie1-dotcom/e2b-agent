@@ -1,0 +1,6 @@
+fastapi
+uvicorn
+httpx
+e2b-code-interpreter
+python-dotenv
+pydantic
