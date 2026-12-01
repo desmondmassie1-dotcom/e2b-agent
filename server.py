@@ -1912,6 +1912,66 @@ async def session_status(
     }
 
 
+# --- Archetype scheduler loop -------------------------------------------------
+# Every five minutes, POST to the Archetype app's scheduler tick so
+# due Auto jobs fire with nobody watching. The app does all the work
+# (it settles finished runs, then fires due jobs through this
+# server); this loop only knocks. It authenticates with the same
+# APP_SECRET the app uses to call this server, sent as the
+# x-app-secret header, and logs only the counts the tick returns —
+# never the secret, never a job's content.
+#
+# Failure-silent by design: a refused or failed tick is logged in one
+# line and retried next cycle; it must never disturb request
+# handling. One honest limit: the hosting free tier sleeps this
+# process when idle, and a sleeping process cannot tick — the loop
+# only runs while the service is awake (any app call wakes it, and
+# ticking resumes from there).
+ARCHETYPE_APP_URL = os.environ.get(
+    "ARCHETYPE_APP_URL", "https://archetype-d81b6183.base44.app"
+).rstrip("/")
+SCHEDULER_TICK_SECONDS = 300
+SCHEDULER_INITIAL_DELAY_SECONDS = 60
+
+
+def _scheduler_tick_once():
+    secret = os.environ.get("APP_SECRET")
+    if not secret:
+        return
+    try:
+        with httpx.Client(timeout=180) as client:
+            response = client.post(
+                f"{ARCHETYPE_APP_URL}/api/scheduler/tick",
+                headers={"x-app-secret": secret},
+            )
+        if response.status_code == 200:
+            data = response.json()
+            errors = data.get("errors") or []
+            print(
+                "[scheduler] tick ok: "
+                f"fired={data.get('fired', 0)} settled={data.get('settled', 0)} "
+                f"skipped={data.get('skipped', 0)} errors={len(errors)}",
+                flush=True,
+            )
+        else:
+            print(f"[scheduler] tick refused: HTTP {response.status_code}", flush=True)
+    except Exception as exc:  # a tick failure must never surface
+        print(f"[scheduler] tick failed: {exc}", flush=True)
+
+
+def _scheduler_loop():
+    time.sleep(SCHEDULER_INITIAL_DELAY_SECONDS)
+    while True:
+        _scheduler_tick_once()
+        time.sleep(SCHEDULER_TICK_SECONDS)
+
+
+_scheduler_thread = threading.Thread(
+    target=_scheduler_loop, daemon=True, name="archetype-scheduler"
+)
+_scheduler_thread.start()
+
+
 if __name__ == "__main__":
     import uvicorn
 
