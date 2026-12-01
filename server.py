@@ -1404,7 +1404,7 @@ def main(argv):
         print(json.dumps({"ok": False, "error": "ARCHETYPE_APP_URL / ARCHETYPE_RUN_TOKEN are not set in this session."}))
         return 2
     if len(argv) < 2 or argv[1] not in OPS:
-        print(json.dumps({"ok": False, "error": "usage: archetype-bridge.py <op> '<json input>'", "ops": OPS}))
+        print(json.dumps({\"ok\": False, \"error\": \"usage: archetype-bridge.py <op> '<json input>'\", \"ops\": OPS, \"help\": \"createTask and updateTask accept the assignment fields owner (who is responsible) and owner_type: 'human' or 'ai'\"}))
         return 2
     op = argv[1]
     raw = argv[2] if len(argv) > 2 else "{}"
@@ -1416,6 +1416,10 @@ def main(argv):
     body = json.dumps({"op": op, "input": data}).encode()
     req = urllib.request.Request(app_url + "/api/runtime/tool", data=body, method="POST")
     req.add_header("content-type", "application/json")
+    # A named User-Agent is required: the app's edge blocks
+    # urllib's default one with HTTP 403 (the acceptance run had
+    # to diagnose that itself before its first call landed).
+    req.add_header("user-agent", "ArchetypeBridge/1.0")
     req.add_header("x-run-token", token)
     try:
         with urllib.request.urlopen(req, timeout=30) as resp:
@@ -1959,6 +1963,9 @@ def _compose_runtime_brief(payload):
         "   python3 archetype-bridge.py <operation> '<json input>'",
         "   Operations: createAgent, updateAgent, createTask, updateTask, listEntities, getEntity, writeStep, completeRun, failRun.",
         "   listEntities / getEntity accept entity names: Organization, Agent, Task, Workflow, RuntimeRun, RuntimeStep.",
+        "   createTask takes the assignment at create: owner (the person or agent responsible) and owner_type —",
+        "   exactly \"human\" or \"ai\"; updateTask accepts the same fields. Any other owner_type is refused,",
+        "   with the valid values named in the refusal.",
         "   Everything the bridge does is scoped to this run's organization; other organizations' records are refused.",
         "   Use your computer and your other tools for everything that is not an Archetype operation.",
         "3. Keep the record honest as you work: mark each step in_progress when you start it and complete or",
