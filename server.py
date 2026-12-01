@@ -578,6 +578,12 @@ def _create_desktop():
         api_key=os.environ["E2B_API_KEY"],
         timeout=WORK_SANDBOX_TIMEOUT,
         resolution=(1280, 800),
+        # The stream URL is loaded in a browser iframe, which cannot send
+        # the e2b-traffic-access-token header — without this, E2B's proxy
+        # answers 403 "Missing traffic access token". Public traffic keeps
+        # the noVNC page reachable; the stream itself stays protected by
+        # its per-sandbox VNC password (stream auth key in the URL).
+        network={"allow_public_traffic": True},
     )
 
 
