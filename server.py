@@ -1951,6 +1951,10 @@ def _compose_runtime_brief(payload):
         "   - Blocked or impossible: python3 archetype-bridge.py failRun '{\"reason\": \"<why>\"}'",
         "   Never claim work is done in Archetype unless the bridge confirms it, and never say the run is",
         "   verified — verification is the platform's job, not yours.",
+        "   The user may have declared verification checks for this run when they created it; you cannot set",
+        "   or change them. When you call completeRun, the platform reads the records back and runs those",
+        "   checks, and the response tells you the outcome: verified, or reopened with the failed checks",
+        "   named. If the run reopens, fix the gap the failed checks name and call completeRun again.",
         "5. If you need a decision, ask the user with your question tool and keep working on anything that",
         "   does not depend on the answer.",
     ]
