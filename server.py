@@ -11,6 +11,10 @@ Endpoints:
   GET  /api/work/{id}   -> v2: poll job status, log tail, result, stream URL.
   POST /api/image       -> Studio: generate ONE image via OpenRouter's Images
                            API; returns it as a data URL.
+  POST /api/video       -> Studio: submit ONE video job to OpenRouter's
+                           Videos API; returns the job id immediately.
+  GET  /api/video/{id}  -> Studio: poll a video job; on completion returns
+                           the signed playback URL and the reported cost.
   POST /api/session            -> v3: start a conversational session: a
                                   persistent Claude Code process on a desktop
                                   sandbox, driven by a file-bridged runner.
@@ -56,6 +60,19 @@ ALLOWED_MODELS = [
     "anthropic/claude-sonnet-4",
 ]
 DEFAULT_MODEL = "meta/muse-wonder"
+# E2B desktop rate card for the stock desktop size used by work/session
+# sandboxes. The app duplicates these constants in src/lib/usage-finance.js;
+# keep both places in sync. Paused time is excluded by session active-time
+# tracking below.
+E2B_DESKTOP_VCPUS = 8
+E2B_DESKTOP_RAM_GIB = 8
+E2B_VCPU_USD_PER_SECOND = 0.000014
+E2B_RAM_USD_PER_GIB_SECOND = 0.0000045
+E2B_DESKTOP_USD_PER_ACTIVE_SECOND = (
+    E2B_DESKTOP_VCPUS * E2B_VCPU_USD_PER_SECOND
+    + E2B_DESKTOP_RAM_GIB * E2B_RAM_USD_PER_GIB_SECOND
+)
+E2B_DESKTOP_USD_PER_ACTIVE_HOUR = E2B_DESKTOP_USD_PER_ACTIVE_SECOND * 3600
 # ---------------------------------------------------------------------------
 
 OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
@@ -117,6 +134,24 @@ class ChatRequest(BaseModel):
     model: str | None = None
 
 
+def _accumulate_chat_usage(totals, usage):
+    """Add one OpenRouter usage object to a chat response accumulator.
+
+    Only fields the provider actually reports are retained. A missing cost
+    stays missing; the app records that event as unpriced rather than
+    estimating a model price.
+    """
+    if not isinstance(usage, dict):
+        return
+    for source, target in (("prompt_tokens", "input_tokens"), ("completion_tokens", "output_tokens")):
+        value = usage.get(source)
+        if isinstance(value, (int, float)):
+            totals[target] = totals.get(target, 0) + value
+    cost = usage.get("cost")
+    if isinstance(cost, (int, float)):
+        totals["cost_usd"] = totals.get("cost_usd", 0.0) + float(cost)
+
+
 def sandbox_run_code(sandbox, code):
     execution = sandbox.run_code(code)
     parts = []
@@ -155,7 +190,9 @@ async def call_model(model, messages):
             json={"model": model, "messages": messages, "tools": TOOLS, "tool_choice": "auto"},
         )
         resp.raise_for_status()
-        return resp.json()["choices"][0]["message"]
+        body = resp.json()
+        usage = body.get("usage") if isinstance(body, dict) else None
+        return body["choices"][0]["message"], usage if isinstance(usage, dict) else {}
 
 
 def anthropic_configured():
@@ -216,9 +253,11 @@ async def chat(payload: ChatRequest, request: Request, x_app_secret: str | None 
         sandbox = session["sandbox"]
         session["messages"].append({"role": "user", "content": payload.message})
         trail = []
+        usage_totals = {}
 
         for _step in range(MAX_STEPS):
-            message = await call_model(model, session["messages"])
+            message, usage = await call_model(model, session["messages"])
+            _accumulate_chat_usage(usage_totals, usage)
             session["messages"].append(message)
             tool_calls = message.get("tool_calls") or []
             if not tool_calls:
@@ -227,6 +266,7 @@ async def chat(payload: ChatRequest, request: Request, x_app_secret: str | None 
                     "session_id": session_id,
                     "model": model,
                     "trail": trail,
+                    "usage": usage_totals,
                 }
             for call in tool_calls:
                 name = call["function"]["name"]
@@ -257,6 +297,7 @@ async def chat(payload: ChatRequest, request: Request, x_app_secret: str | None 
             "session_id": session_id,
             "model": model,
             "trail": trail,
+            "usage": usage_totals,
         }
 
 
@@ -717,6 +758,9 @@ async def work_status(job_id: str, x_app_secret: str | None = Header(default=Non
         job = jobs.get(job_id)
         if job is None:
             raise HTTPException(status_code=404, detail="unknown job_id")
+        result_event = job.get("_result_event") or {}
+        cost = result_event.get("total_cost_usd")
+        end = job.get("finished_at") or time.time()
         return {
             "job_id": job["id"],
             "status": job["status"],
@@ -728,6 +772,8 @@ async def work_status(job_id: str, x_app_secret: str | None = Header(default=Non
             "log_tail": job["log"][-LOG_TAIL_CHARS:],
             "result": job["result"],
             "error": job["error"],
+            "cost_usd": float(cost) if isinstance(cost, (int, float)) else None,
+            "active_seconds": max(0.0, end - job["created_at"]),
         }
 
 
@@ -846,6 +892,185 @@ async def generate_image(payload: ImageRequest, x_app_secret: str | None = Heade
         status_code=502,
         content={"ok": False, "error": "OpenRouter returned an image item with no data"},
     )
+
+
+# ------------------------------------------------------------ studio videos
+# POST /api/video submits ONE video generation job to OpenRouter's Videos
+# API (POST /api/v1/videos) with the server's OPENROUTER_API_KEY and returns
+# the job id immediately — video generation is asynchronous (typically 30
+# seconds to several minutes). GET /api/video/{job_id} polls the job and
+# normalizes its status.
+#
+# Contract (OpenRouter Video Generation API reference, read 2026-11-30):
+# submit returns 202 with {"id", "polling_url"} — the polling URL points at
+# a regional host and must be used exactly as returned, so it is kept in
+# memory keyed by job id (with the canonical URL as fallback after a server
+# restart). Poll responses carry status (pending / in_progress / completed
+# / failed / cancelled / expired), optional progress (0-100) and
+# status_detail, and on completion the signed playback URL list `urls`
+# (no auth header needed — safe to hand to a browser) plus the final charge
+# as usage.cost. The `unsigned_urls` list is NEVER returned to callers: it
+# requires the API key to fetch. The key goes only to OpenRouter — never
+# logged, never returned.
+
+OPENROUTER_VIDEOS_URL = "https://openrouter.ai/api/v1/videos"
+DEFAULT_VIDEO_MODEL = "google/veo-3.1"
+VIDEO_SUBMIT_TIMEOUT = 60  # seconds; submit is a quick admit call
+VIDEO_POLL_TIMEOUT = 30  # seconds; a poll is a status read
+VIDEO_TERMINAL_STATUSES = ("completed", "failed", "cancelled", "expired")
+
+# openrouter job id -> {"polling_url": str, "model": str}
+_video_jobs = {}
+
+
+class VideoRequest(BaseModel):
+    prompt: str
+    model: str | None = None
+    aspect_ratio: str | None = None
+    duration: int | None = None
+    resolution: str | None = None
+    camera_motion: str | None = None
+
+
+@app.post("/api/video")
+async def submit_video(payload: VideoRequest, x_app_secret: str | None = Header(default=None)):
+    check_app_secret(x_app_secret)
+    if not openrouter_configured():
+        raise HTTPException(
+            status_code=503,
+            detail="openrouter not configured: OPENROUTER_API_KEY is not set on the server",
+        )
+    prompt = payload.prompt.strip()
+    if not prompt:
+        raise HTTPException(status_code=400, detail="prompt is empty")
+    # Camera-motion presets (Higgsfield-style named moves) arrive as plain
+    # motion language and are composed into the prompt here, so a caller
+    # that passes them separately still gets the move named in the prompt —
+    # the form the video models follow best.
+    motion = (payload.camera_motion or "").strip()
+    if motion:
+        prompt = f"{prompt} Camera: {motion}."
+
+    upstream = {"model": payload.model or DEFAULT_VIDEO_MODEL, "prompt": prompt}
+    if payload.duration:
+        upstream["duration"] = payload.duration
+    if payload.aspect_ratio:
+        upstream["aspect_ratio"] = payload.aspect_ratio
+    if payload.resolution:
+        upstream["resolution"] = payload.resolution
+
+    try:
+        async with httpx.AsyncClient(timeout=VIDEO_SUBMIT_TIMEOUT) as client:
+            resp = await client.post(
+                OPENROUTER_VIDEOS_URL,
+                headers={
+                    "Authorization": f"Bearer {os.environ['OPENROUTER_API_KEY']}",
+                    "Content-Type": "application/json",
+                },
+                json=upstream,
+            )
+    except Exception as exc:
+        return JSONResponse(
+            status_code=502,
+            content={"ok": False, "error": f"could not reach OpenRouter: {_short(exc, IMAGE_ERROR_CHARS)}"},
+        )
+
+    if resp.status_code >= 400:
+        return JSONResponse(
+            status_code=resp.status_code,
+            content={"ok": False, "error": _provider_error_message(resp)},
+        )
+
+    try:
+        body = resp.json()
+    except Exception:
+        body = None
+    job_id = body.get("id") if isinstance(body, dict) else None
+    if not isinstance(job_id, str) or not job_id:
+        return JSONResponse(
+            status_code=502,
+            content={"ok": False, "error": "OpenRouter accepted the request but returned no job id"},
+        )
+    polling_url = body.get("polling_url")
+    _video_jobs[job_id] = {
+        "polling_url": polling_url if isinstance(polling_url, str) and polling_url else f"{OPENROUTER_VIDEOS_URL}/{job_id}",
+        "model": upstream["model"],
+    }
+    return {
+        "ok": True,
+        "job_id": job_id,
+        "status": body.get("status") if isinstance(body.get("status"), str) else "pending",
+        "model": upstream["model"],
+    }
+
+
+@app.get("/api/video/{job_id}")
+async def video_status(job_id: str, x_app_secret: str | None = Header(default=None)):
+    check_app_secret(x_app_secret)
+    if not openrouter_configured():
+        raise HTTPException(
+            status_code=503,
+            detail="openrouter not configured: OPENROUTER_API_KEY is not set on the server",
+        )
+    record = _video_jobs.get(job_id) or {}
+    poll_url = record.get("polling_url") or f"{OPENROUTER_VIDEOS_URL}/{job_id}"
+
+    try:
+        async with httpx.AsyncClient(timeout=VIDEO_POLL_TIMEOUT) as client:
+            resp = await client.get(
+                poll_url,
+                headers={"Authorization": f"Bearer {os.environ['OPENROUTER_API_KEY']}"},
+            )
+    except Exception as exc:
+        return JSONResponse(
+            status_code=502,
+            content={"ok": False, "error": f"could not reach OpenRouter: {_short(exc, IMAGE_ERROR_CHARS)}"},
+        )
+
+    if resp.status_code >= 400:
+        return JSONResponse(
+            status_code=resp.status_code,
+            content={"ok": False, "error": _provider_error_message(resp)},
+        )
+
+    try:
+        body = resp.json()
+    except Exception:
+        body = None
+    if not isinstance(body, dict):
+        return JSONResponse(
+            status_code=502,
+            content={"ok": False, "error": "OpenRouter returned an unreadable job status"},
+        )
+
+    status = body.get("status") if isinstance(body.get("status"), str) else "pending"
+    result = {
+        "ok": True,
+        "job_id": job_id,
+        "status": status,
+        "model": record.get("model") or (body.get("model") if isinstance(body.get("model"), str) else None),
+    }
+    progress = body.get("progress")
+    if isinstance(progress, (int, float)) and not isinstance(progress, bool):
+        result["progress"] = progress
+    if isinstance(body.get("status_detail"), str) and body["status_detail"]:
+        result["status_detail"] = body["status_detail"]
+    if status == "completed":
+        urls = body.get("urls")
+        if isinstance(urls, list) and urls and isinstance(urls[0], str):
+            result["video_url"] = urls[0]
+        usage = body.get("usage")
+        if isinstance(usage, dict) and isinstance(usage.get("cost"), (int, float)):
+            result["cost"] = usage["cost"]
+        expires_at = body.get("expires_at")
+        if isinstance(expires_at, (int, float)) and not isinstance(expires_at, bool):
+            result["expires_at"] = expires_at
+    if status in VIDEO_TERMINAL_STATUSES and status != "completed":
+        error = body.get("error")
+        if isinstance(error, dict):
+            error = error.get("message")
+        result["error"] = error if isinstance(error, str) and error else f"Video job {status}"
+    return result
 
 
 # ------------------------------------------------- conversational sessions (v3)
@@ -1170,6 +1395,23 @@ def _cancel_session_timer(session, key):
         session[key] = None
 
 
+def _freeze_session_active_time(session):
+    started = session.get("_active_started_at")
+    if started is not None:
+        session["_active_seconds"] = session.get("_active_seconds", 0.0) + max(
+            0.0, time.time() - started
+        )
+        session["_active_started_at"] = None
+
+
+def _session_active_seconds(session):
+    total = session.get("_active_seconds", 0.0)
+    started = session.get("_active_started_at")
+    if started is not None:
+        total += max(0.0, time.time() - started)
+    return round(float(total), 3)
+
+
 def _release_session_slot(session):
     if session.get("_slot_released"):
         return
@@ -1226,12 +1468,14 @@ def _ingest_runner_event(session, event):
         cost = event.get("cost_usd")
         if isinstance(cost, (int, float)):
             session["totals"]["cost_usd"] = float(cost)
+            session["totals"]["cost_reported"] = True
         session["pending_question"] = None
         if session["status"] != "ended":
             session["status"] = "waiting"
         _schedule_session_pause(session)
     elif kind == "error":
         if session["status"] != "ended":
+            _freeze_session_active_time(session)
             session["status"] = "error"
             session["error"] = str(event.get("error") or "Claude Code failed")
         _cancel_session_timer(session, "_pause_timer")
@@ -1290,6 +1534,7 @@ def _pause_session(session):
     except Exception:
         _schedule_session_pause(session)  # retry after another grace period
         return
+    _freeze_session_active_time(session)
     session["status"] = "paused"
     session["paused_at"] = time.time()
     timer = threading.Timer(
@@ -1346,6 +1591,7 @@ async def _resume_session(session):
         timeout=WORK_SANDBOX_TIMEOUT,
     )
     session["_desktop"] = desktop
+    session["_active_started_at"] = time.time()
     try:
         session["stream_url"] = await asyncio.to_thread(_start_stream, desktop)
     except Exception:
@@ -1431,6 +1677,7 @@ async def _setup_session(session):
         session["_sync_task"] = asyncio.create_task(_session_sync_loop(session))
     except Exception as exc:
         if session["status"] != "ended":
+            _freeze_session_active_time(session)
             session["status"] = "error"
             session["error"] = f"session setup failed: {exc}"
         _release_session_slot(session)
@@ -1478,11 +1725,13 @@ async def create_session(
         "stream_url": None,
         "events": [],
         "pending_question": None,
-        "totals": {"turns": 0, "cost_usd": 0.0},
+        "totals": {"turns": 0, "cost_usd": 0.0, "cost_reported": False},
         "error": None,
         "created_at": time.time(),
         "last_activity_at": time.time(),
         "paused_at": None,
+        "_active_seconds": 0.0,
+        "_active_started_at": time.time(),
         "_desktop": None,
         "_lock": threading.Lock(),
         "_events_lines": 0,
@@ -1602,16 +1851,35 @@ async def session_end(
     check_app_secret(x_app_secret)
     session = _get_session_or_404(session_id)
     if session["status"] == "ended":
-        return {"ok": True, "session_id": session["id"], "status": "ended"}
+        return {
+            "ok": True,
+            "session_id": session["id"],
+            "status": "ended",
+            "provider": session["provider"],
+            "model": session["model"],
+            "effective_model": session["effective_model"],
+            "totals": session["totals"],
+            "active_seconds": _session_active_seconds(session),
+        }
     _cancel_session_timer(session, "_pause_timer")
     _cancel_session_timer(session, "_kill_timer")
+    _freeze_session_active_time(session)
     session["status"] = "ended"
     sync_task = session.get("_sync_task")
     if sync_task is not None:
         sync_task.cancel()
     await asyncio.to_thread(_kill_session_sandbox, session)
     _release_session_slot(session)
-    return {"ok": True, "session_id": session["id"], "status": "ended"}
+    return {
+        "ok": True,
+        "session_id": session["id"],
+        "status": "ended",
+        "provider": session["provider"],
+        "model": session["model"],
+        "effective_model": session["effective_model"],
+        "totals": session["totals"],
+        "active_seconds": _session_active_seconds(session),
+    }
 
 
 @app.get("/api/session/{session_id}")
@@ -1639,6 +1907,7 @@ async def session_status(
         "next_cursor": next_cursor,
         "pending_question": session["pending_question"],
         "totals": session["totals"],
+        "active_seconds": _session_active_seconds(session),
         "error": session["error"],
     }
 
