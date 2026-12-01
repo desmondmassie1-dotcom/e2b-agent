@@ -31,6 +31,14 @@ value goes on the server and in Base44 as `AGENT_APP_SECRET`, alongside
 keys the code fails safe: the CLI/tests exit with a clear missing-key error and
 the web server answers `503 keys not configured` on `/api/chat`.
 
+`ANTHROPIC_API_KEY` (also hosting-platform secrets only) powers work mode:
+`POST /api/work` starts a Claude Code job inside a visible E2B desktop sandbox
+and returns a noVNC `stream_url`; poll `GET /api/work/{job_id}` for status,
+log tail, and the final result. Work jobs take an optional
+`{"provider": "anthropic" | "openrouter", "model": "..."}` — OpenRouter mode
+runs Claude Code against OpenRouter's Anthropic-compatible endpoint using the
+`OPENROUTER_API_KEY`, so non-Claude models work too.
+
 ## Run the CLI locally
 
 ```bash
