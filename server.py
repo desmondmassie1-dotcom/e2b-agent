@@ -18,6 +18,16 @@ Endpoints:
   POST /api/session            -> v3: start a conversational session: a
                                   persistent Claude Code process on a desktop
                                   sandbox, driven by a file-bridged runner.
+  POST /api/runtime-session    -> Agentic Runtime V1: start a v3 session
+                                  bound to one Archetype runtime run. The
+                                  sandbox carries the run's capability token
+                                  (ARCHETYPE_RUN_TOKEN) + the app URL
+                                  (ARCHETYPE_APP_URL) for the bridge CLI the
+                                  server writes into the sandbox, and the
+                                  runtime brief is delivered as the first
+                                  message. The token is a scoped capability
+                                  (one run, one organization, expiring) —
+                                  never a provider key or sandbox credential.
   POST /api/session/{id}/message -> send one user turn (resumes if paused).
   POST /api/session/{id}/answer  -> answer a question Claude asked.
   POST /api/session/{id}/end     -> end the conversation, kill the sandbox.
@@ -1110,6 +1120,10 @@ SESSION_INBOX_DIR = SESSION_DIR + "/inbox"
 SESSION_EVENTS_PATH = SESSION_DIR + "/events.jsonl"
 SESSION_LOG_PATH = SESSION_DIR + "/session.log"
 SESSION_RUNNER_PATH = SESSION_DIR + "/runner.py"
+# Runtime sessions (Agentic Runtime V1) also get the bridge CLI in
+# the sandbox working directory — the agent's tool for every
+# Archetype operation, called like any other command.
+RUNTIME_BRIDGE_CLI_PATH = WORK_DIR + "/archetype-bridge.py"
 MAX_CONCURRENT_SESSIONS = 3  # live (not-yet-ended) sessions
 MAX_SESSIONS = 50  # in-memory session store cap; ended/error evicted first
 SESSION_PAUSE_GRACE_SECONDS = 60  # idle-after-waiting before the sandbox pauses
@@ -1360,6 +1374,66 @@ def main():
 
 if __name__ == "__main__":
     main()
+'''
+
+# The runtime bridge CLI, written into the sandbox at runtime-session
+# setup (Agentic Runtime V1, Phase 1). The agent runs it like any
+# other tool: `python3 archetype-bridge.py <op> '<json input>'`. It
+# reads the run's capability token and the app URL from the session
+# environment and calls the app's tool bridge (POST /api/runtime/tool
+# with the x-run-token header), printing the JSON result. The token
+# is a scoped capability — one run, one organization, expiring — not
+# a provider key or a sandbox credential; the CLI never prints it.
+RUNTIME_BRIDGE_CLI_PY = '''#!/usr/bin/env python3
+import json
+import os
+import sys
+import urllib.error
+import urllib.request
+
+OPS = [
+    "createAgent", "updateAgent", "createTask", "updateTask",
+    "listEntities", "getEntity", "writeStep", "completeRun", "failRun",
+]
+
+
+def main(argv):
+    app_url = os.environ.get("ARCHETYPE_APP_URL", "").rstrip("/")
+    token = os.environ.get("ARCHETYPE_RUN_TOKEN", "")
+    if not app_url or not token:
+        print(json.dumps({"ok": False, "error": "ARCHETYPE_APP_URL / ARCHETYPE_RUN_TOKEN are not set in this session."}))
+        return 2
+    if len(argv) < 2 or argv[1] not in OPS:
+        print(json.dumps({"ok": False, "error": "usage: archetype-bridge.py <op> '<json input>'", "ops": OPS}))
+        return 2
+    op = argv[1]
+    raw = argv[2] if len(argv) > 2 else "{}"
+    try:
+        data = json.loads(raw)
+    except Exception:
+        print(json.dumps({"ok": False, "error": "the input argument is not valid JSON"}))
+        return 2
+    body = json.dumps({"op": op, "input": data}).encode()
+    req = urllib.request.Request(app_url + "/api/runtime/tool", data=body, method="POST")
+    req.add_header("content-type", "application/json")
+    req.add_header("x-run-token", token)
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            payload = json.loads(resp.read().decode() or "{}")
+    except urllib.error.HTTPError as exc:
+        try:
+            payload = json.loads(exc.read().decode() or "{}")
+        except Exception:
+            payload = {"ok": False, "error": "bridge HTTP %d" % exc.code}
+    except Exception as exc:
+        print(json.dumps({"ok": False, "error": "bridge unreachable: %s" % exc}))
+        return 1
+    print(json.dumps(payload))
+    return 0 if payload.get("ok") else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
 '''
 
 # session_id -> session dict. Worker/sync code mutates sessions;
@@ -1648,6 +1722,13 @@ async def _setup_session(session):
         await asyncio.to_thread(
             desktop.files.write, SESSION_RUNNER_PATH, SESSION_RUNNER_PY
         )
+        if session.get("_runtime"):
+            # A runtime session's agent operates Archetype through the
+            # bridge CLI; write it into the working directory before
+            # the runner starts.
+            await asyncio.to_thread(
+                desktop.files.write, RUNTIME_BRIDGE_CLI_PATH, RUNTIME_BRIDGE_CLI_PY
+            )
         await asyncio.to_thread(desktop.files.write, SESSION_EVENTS_PATH, "")
         # A terminal on the desktop tails the readable session log, so the
         # Watch panel shows the work as it happens. Best effort.
@@ -1667,10 +1748,25 @@ async def _setup_session(session):
         cmd = _PATH_PREFIX + f"python3 {SESSION_RUNNER_PATH}"
         if session["provider"] == "anthropic" and session["model"]:
             cmd += " --model " + shlex.quote(session["model"])
+        envs = _claude_env(session["provider"], session["model"])
+        runtime = session.get("_runtime")
+        if runtime:
+            # The run's capability token and the app URL ride in the
+            # session environment only — never in the brief text,
+            # never in an event, never logged. The runner's Claude
+            # process inherits them, and the bridge CLI reads them
+            # from here. The token is a scoped capability (one run,
+            # one organization, expiring); it is not a provider key
+            # and grants nothing outside the run's bridge operations.
+            envs = {
+                **envs,
+                "ARCHETYPE_RUN_TOKEN": runtime["run_token"],
+                "ARCHETYPE_APP_URL": runtime["app_url"],
+            }
         desktop.commands.run(
             cmd,
             background=True,
-            envs=_claude_env(session["provider"], session["model"]),
+            envs=envs,
             cwd=WORK_DIR,
             timeout=WORK_SANDBOX_TIMEOUT,
         )
@@ -1683,12 +1779,8 @@ async def _setup_session(session):
         _release_session_slot(session)
 
 
-@app.post("/api/session")
-async def create_session(
-    payload: SessionCreateRequest, x_app_secret: str | None = Header(default=None)
-):
-    check_app_secret(x_app_secret)
-    provider = (payload.provider or "anthropic").lower()
+def _check_session_prereqs(provider):
+    """The provider/E2B readiness checks every session start shares."""
     if provider not in ("anthropic", "openrouter"):
         raise HTTPException(status_code=400, detail=f"Unknown provider: {provider}")
     if not os.environ.get("E2B_API_KEY"):
@@ -1706,6 +1798,31 @@ async def create_session(
             detail="openrouter not configured: OPENROUTER_API_KEY is not set on the server",
         )
 
+
+def _session_start_response(session):
+    return {
+        "session_id": session["id"],
+        "sandbox_id": session["sandbox_id"],
+        "stream_url": session["stream_url"],
+        "status": "starting",
+        "provider": session["provider"],
+        "model": session["model"],
+        "effective_model": session["effective_model"],
+    }
+
+
+async def _create_v3_session(provider, model, runtime=None):
+    """Creates and registers a v3 session and kicks off its setup.
+
+    `runtime` (Agentic Runtime V1) binds the session to one Archetype
+    runtime run: {"app_url", "run_token", "organization_id",
+    "agent_id"}. A runtime session IS a v3 session — same pause rule,
+    events, totals and lifecycle — with three extras handled in
+    _setup_session: the bridge CLI written into the sandbox, and the
+    run token + app URL in the session environment for that CLI. The
+    token stays server-side memory + sandbox env; it never enters a
+    response (responses are hand-shaped) or an event.
+    """
     try:
         await asyncio.wait_for(_session_semaphore.acquire(), timeout=0.1)
     except asyncio.TimeoutError:
@@ -1717,8 +1834,8 @@ async def create_session(
     session = {
         "id": str(uuid.uuid4()),
         "provider": provider,
-        "model": payload.model,
-        "effective_model": payload.model
+        "model": model,
+        "effective_model": model
         or (DEFAULT_MODEL if provider == "openrouter" else None),
         "status": "starting",
         "sandbox_id": None,
@@ -1730,6 +1847,7 @@ async def create_session(
         "created_at": time.time(),
         "last_activity_at": time.time(),
         "paused_at": None,
+        "_runtime": runtime,
         "_active_seconds": 0.0,
         "_active_started_at": time.time(),
         "_desktop": None,
@@ -1766,15 +1884,124 @@ async def create_session(
 
     _register_session(session)
     session["_setup_task"] = asyncio.create_task(_setup_session(session))
-    return {
-        "session_id": session["id"],
-        "sandbox_id": session["sandbox_id"],
-        "stream_url": session["stream_url"],
-        "status": "starting",
-        "provider": session["provider"],
-        "model": session["model"],
-        "effective_model": session["effective_model"],
+    return session
+
+
+@app.post("/api/session")
+async def create_session(
+    payload: SessionCreateRequest, x_app_secret: str | None = Header(default=None)
+):
+    check_app_secret(x_app_secret)
+    provider = (payload.provider or "anthropic").lower()
+    _check_session_prereqs(provider)
+    session = await _create_v3_session(provider, payload.model)
+    return _session_start_response(session)
+
+
+class RuntimeSessionRequest(BaseModel):
+    app_url: str
+    run_token: str
+    objective: str
+    organization_id: str
+    provider: str | None = None
+    model: str | None = None
+    agent_id: str | None = None
+    context: str | None = None
+    objectives: str | None = None
+
+
+def _compose_runtime_brief(payload):
+    """The runtime session's first message: the standing context (when
+    the app composed one — agent instructions + recalled memories, in
+    exactly the format a conversation's first message carries, so the
+    thread strips it the same way) followed by the visible brief.
+
+    The brief states the objective and the operating contract: plan
+    into steps, work through the bridge CLI for Archetype operations
+    and the computer for everything else, keep steps current, and
+    close the run. The run token is NOT part of this text — it lives
+    only in the session environment, because message text lands in
+    events and logs.
+    """
+    lines = [
+        "You are working a recorded runtime run for your organization in Archetype.",
+        "",
+        "OBJECTIVE",
+        payload.objective.strip(),
+    ]
+    objectives = (payload.objectives or "").strip()
+    if objectives:
+        lines += ["", "THE ORGANIZATION'S OBJECTIVES", objectives]
+    lines += [
+        "",
+        "HOW TO WORK THIS RUN",
+        "1. Plan first: record the steps of your plan with the bridge CLI before you start executing:",
+        "   python3 archetype-bridge.py writeStep '{\"title\": \"<step>\"}'",
+        "   Add every step up front; you can add more later as the work becomes clear.",
+        "2. Do every Archetype operation through the bridge CLI (it is in your working directory):",
+        "   python3 archetype-bridge.py <operation> '<json input>'",
+        "   Operations: createAgent, updateAgent, createTask, updateTask, listEntities, getEntity, writeStep, completeRun, failRun.",
+        "   listEntities / getEntity accept entity names: Organization, Agent, Task, Workflow, RuntimeRun, RuntimeStep.",
+        "   Everything the bridge does is scoped to this run's organization; other organizations' records are refused.",
+        "   Use your computer and your other tools for everything that is not an Archetype operation.",
+        "3. Keep the record honest as you work: mark each step in_progress when you start it and complete or",
+        "   failed when it ends (writeStep with the step id and the new status).",
+        "4. Finish through the bridge, not just in chat:",
+        "   - Success: python3 archetype-bridge.py completeRun '{\"result_summary\": \"<what was done and how it was checked>\"}'",
+        "   - Blocked or impossible: python3 archetype-bridge.py failRun '{\"reason\": \"<why>\"}'",
+        "   Never claim work is done in Archetype unless the bridge confirms it, and never say the run is",
+        "   verified — verification is the platform's job, not yours.",
+        "5. If you need a decision, ask the user with your question tool and keep working on anything that",
+        "   does not depend on the answer.",
+    ]
+    brief = "\n".join(lines)
+    # The standing context is concatenated with no separator, exactly
+    # as the app's own first-message composition joins its layers, so
+    # the conversation thread strips it back off the same way.
+    context = (payload.context or "").strip()
+    return f"{context}{brief}" if context else brief
+
+
+@app.post("/api/runtime-session")
+async def create_runtime_session(
+    payload: RuntimeSessionRequest, x_app_secret: str | None = Header(default=None)
+):
+    """Starts a v3 session bound to one Archetype runtime run and
+    delivers the runtime brief as its first message.
+
+    The run token arrives in the body from the app (which received it
+    once, from run creation) and is placed ONLY in the sandbox
+    session's environment. It is a scoped capability — one run, one
+    organization, expiring, revocable — not a provider key and not a
+    sandbox credential.
+    """
+    check_app_secret(x_app_secret)
+    provider = (payload.provider or "anthropic").lower()
+    _check_session_prereqs(provider)
+    app_url = (payload.app_url or "").strip().rstrip("/")
+    if not app_url.startswith(("https://", "http://")):
+        raise HTTPException(status_code=400, detail="app_url must be an http(s) URL")
+    run_token = (payload.run_token or "").strip()
+    if not run_token:
+        raise HTTPException(status_code=400, detail="run_token is required")
+    objective = (payload.objective or "").strip()
+    if not objective:
+        raise HTTPException(status_code=400, detail="objective is required")
+    organization_id = (payload.organization_id or "").strip()
+    if not organization_id:
+        raise HTTPException(status_code=400, detail="organization_id is required")
+
+    runtime = {
+        "app_url": app_url,
+        "run_token": run_token,
+        "organization_id": organization_id,
+        "agent_id": (payload.agent_id or "").strip() or None,
     }
+    session = await _create_v3_session(provider, payload.model, runtime=runtime)
+    brief = _compose_runtime_brief(payload)
+    _session_append_event(session, {"kind": "user_message", "text": brief})
+    await _deliver_session_inbox(session, {"type": "user_message", "text": brief})
+    return _session_start_response(session)
 
 
 @app.post("/api/session/{session_id}/message")
