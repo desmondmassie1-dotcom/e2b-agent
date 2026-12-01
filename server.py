@@ -9,6 +9,21 @@ Endpoints:
   POST /api/work        -> v2: start a Claude Code job in a VISIBLE E2B desktop
                            sandbox; returns {job_id, sandbox_id, stream_url}.
   GET  /api/work/{id}   -> v2: poll job status, log tail, result, stream URL.
+  POST /api/image       -> Studio: generate ONE image via OpenRouter's Images
+                           API; returns it as a data URL.
+  POST /api/session            -> v3: start a conversational session: a
+                                  persistent Claude Code process on a desktop
+                                  sandbox, driven by a file-bridged runner.
+  POST /api/session/{id}/message -> send one user turn (resumes if paused).
+  POST /api/session/{id}/answer  -> answer a question Claude asked.
+  POST /api/session/{id}/end     -> end the conversation, kill the sandbox.
+  GET  /api/session/{id}?since=N -> poll status + new thread events.
+
+v3 pause rule (product requirement): the desktop PAUSES whenever the agent
+is waiting — on the user, on an answer, or idle past a short grace period —
+and only runs while actively working. Paused sandboxes cost $0 and resume
+with their memory (and the Claude session) intact; a session paused for 2h
+is ended automatically.
 
 Keys (E2B_API_KEY, OPENROUTER_API_KEY, ANTHROPIC_API_KEY) and the optional
 APP_SECRET come from the environment / hosting platform secrets only. Never
@@ -24,7 +39,7 @@ import uuid
 
 import httpx
 from fastapi import FastAPI, Header, HTTPException, Request
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel
 
 # ---------------------------------------------------------------- cost knobs
@@ -714,6 +729,918 @@ async def work_status(job_id: str, x_app_secret: str | None = Header(default=Non
             "result": job["result"],
             "error": job["error"],
         }
+
+
+# ------------------------------------------------------------ studio images
+# POST /api/image generates ONE image through OpenRouter's Images API
+# (POST /api/v1/images) with the server's OPENROUTER_API_KEY and returns it
+# as a data URL. The key goes only to OpenRouter — never logged, never
+# returned. The base64 payload is never logged either (it is megabytes).
+
+OPENROUTER_IMAGES_URL = "https://openrouter.ai/api/v1/images"
+DEFAULT_IMAGE_MODEL = "google/gemini-2.5-flash-image"
+IMAGE_TIMEOUT = 240  # seconds; image generation can take a while
+IMAGE_ERROR_CHARS = 300
+
+
+class ImageRequest(BaseModel):
+    prompt: str
+    model: str | None = None
+    aspect_ratio: str | None = None
+    size: str | None = None
+
+
+def _provider_error_message(resp):
+    """Best-effort short message from an OpenRouter error body."""
+    try:
+        body = resp.json()
+    except Exception:
+        body = None
+    message = None
+    if isinstance(body, dict):
+        error = body.get("error")
+        if isinstance(error, dict):
+            message = error.get("message")
+        elif isinstance(error, str):
+            message = error
+        if not message:
+            message = body.get("message") or body.get("detail")
+    if not message:
+        message = (resp.text or "").strip()
+    return _short(message or f"HTTP {resp.status_code}", IMAGE_ERROR_CHARS)
+
+
+@app.post("/api/image")
+async def generate_image(payload: ImageRequest, x_app_secret: str | None = Header(default=None)):
+    check_app_secret(x_app_secret)
+    if not openrouter_configured():
+        raise HTTPException(
+            status_code=503,
+            detail="openrouter not configured: OPENROUTER_API_KEY is not set on the server",
+        )
+    prompt = payload.prompt.strip()
+    if not prompt:
+        raise HTTPException(status_code=400, detail="prompt is empty")
+
+    # Forward only the optional params the caller actually provided. The
+    # Images API names the size tier "resolution" (512 / 1K / 2K / 4K).
+    upstream = {"model": payload.model or DEFAULT_IMAGE_MODEL, "prompt": prompt}
+    if payload.aspect_ratio:
+        upstream["aspect_ratio"] = payload.aspect_ratio
+    if payload.size:
+        upstream["resolution"] = payload.size
+
+    try:
+        async with httpx.AsyncClient(timeout=IMAGE_TIMEOUT) as client:
+            resp = await client.post(
+                OPENROUTER_IMAGES_URL,
+                headers={
+                    "Authorization": f"Bearer {os.environ['OPENROUTER_API_KEY']}",
+                    "Content-Type": "application/json",
+                },
+                json=upstream,
+            )
+    except Exception as exc:
+        # Transport failures are httpx.HTTPError, but client construction can
+        # also raise httpx.InvalidURL (not an HTTPError subclass) in odd
+        # proxy environments — either way the caller gets a clean 502.
+        return JSONResponse(
+            status_code=502,
+            content={"ok": False, "error": f"could not reach OpenRouter: {_short(exc, IMAGE_ERROR_CHARS)}"},
+        )
+
+    if resp.status_code >= 400:
+        return JSONResponse(
+            status_code=resp.status_code,
+            content={"ok": False, "error": _provider_error_message(resp)},
+        )
+
+    try:
+        body = resp.json()
+    except Exception:
+        body = None
+    items = body.get("data") if isinstance(body, dict) else None
+    item = items[0] if isinstance(items, list) and items else None
+    if not isinstance(item, dict):
+        return JSONResponse(
+            status_code=502,
+            content={"ok": False, "error": "OpenRouter returned no image data"},
+        )
+
+    result = {"ok": True, "model": upstream["model"]}
+    usage = body.get("usage") if isinstance(body, dict) else None
+    if isinstance(usage, dict) and isinstance(usage.get("cost"), (int, float)):
+        result["cost"] = usage["cost"]
+    b64 = item.get("b64_json")
+    if isinstance(b64, str) and b64:
+        mime = item.get("mime_type") or item.get("media_type") or "image/png"
+        result["image_data_url"] = f"data:{mime};base64,{b64}"
+        return result
+    url = item.get("url")
+    if isinstance(url, str) and url:
+        # Some providers return a hosted URL instead of base64; pass it
+        # through in its own field rather than pretending it is a data URL.
+        result["image_url"] = url
+        return result
+    return JSONResponse(
+        status_code=502,
+        content={"ok": False, "error": "OpenRouter returned an image item with no data"},
+    )
+
+
+# ------------------------------------------------- conversational sessions (v3)
+# One persistent conversation per session: a desktop sandbox whose Claude
+# Code process stays alive across turns, driven by a small runner program
+# inside the sandbox. The runner and this server communicate through files
+# in the session directory (the sandbox file API is the transport):
+#
+#   inbox/NNNNNN.json   server -> runner: {"type": "user_message", ...} or
+#                       {"type": "answer", "question_id": ..., "answer": ...}
+#   events.jsonl        runner -> server: normalized thread events
+#                       (turn_started, text, tool, question, turn_done,
+#                       error, ready), one JSON object per line.
+#   session.log         the same events, human-readable; a terminal on the
+#                       desktop tails it so the Watch panel shows activity.
+#
+# The server polls events.jsonl into its own session record while the
+# sandbox runs. Before pausing it takes a final snapshot read, so GET keeps
+# serving the thread from memory while the sandbox is paused (a paused
+# sandbox's files cannot be read). On resume the sync simply continues —
+# events.jsonl only ever grows, and Claude's own session files live in the
+# sandbox filesystem, so pause/resume preserves the conversation memory.
+#
+# Questions use the stream-json control protocol: Claude Code emits a
+# control_request (subtype can_use_tool) for the AskUserQuestion tool; the
+# runner turns it into a `question` event and HOLDS the control response
+# until the server delivers the user's answer through the inbox, then grants
+# the tool with updatedInput.answers filled in. Other tools' can_use_tool
+# requests are granted immediately (the session runs with
+# --dangerously-skip-permissions, like work mode). Fallback, if a future
+# Claude Code stops sending control requests for questions: the question
+# shows up as plain text, the turn ends, and the user's next message serves
+# as the answer in context — the thread still works, just less structured.
+
+SESSION_DIR = "/home/user/work/session"
+SESSION_INBOX_DIR = SESSION_DIR + "/inbox"
+SESSION_EVENTS_PATH = SESSION_DIR + "/events.jsonl"
+SESSION_LOG_PATH = SESSION_DIR + "/session.log"
+SESSION_RUNNER_PATH = SESSION_DIR + "/runner.py"
+MAX_CONCURRENT_SESSIONS = 3  # live (not-yet-ended) sessions
+MAX_SESSIONS = 50  # in-memory session store cap; ended/error evicted first
+SESSION_PAUSE_GRACE_SECONDS = 60  # idle-after-waiting before the sandbox pauses
+SESSION_IDLE_KILL_SECONDS = 2 * 3600  # paused this long -> conversation ends
+SESSION_SYNC_INTERVAL = 1.5  # seconds between events.jsonl polls
+
+# The runner program, written into the sandbox at session setup. It is kept
+# as a source string so server.py stays a single deployable file; the local
+# stub test extracts this constant and runs it against a fake `claude`.
+SESSION_RUNNER_PY = '''#!/usr/bin/env python3
+# Session runner: bridges inbox files <-> a long-lived Claude Code process
+# speaking stream-json on stdin/stdout. Pure stdlib. See server.py for the
+# protocol description. Never logs secrets; provider keys arrive via the
+# process environment only.
+import json
+import os
+import subprocess
+import sys
+import threading
+import time
+
+SESSION_DIR = os.path.dirname(os.path.abspath(__file__))
+INBOX_DIR = os.path.join(SESSION_DIR, "inbox")
+EVENTS_PATH = os.path.join(SESSION_DIR, "events.jsonl")
+LOG_PATH = os.path.join(SESSION_DIR, "session.log")
+WORK_DIR = os.path.dirname(SESSION_DIR)
+
+_events_lock = threading.Lock()
+_stdin_lock = threading.Lock()
+_pending = {}  # control request_id -> the original can_use_tool request
+
+
+def _brief(name, inp):
+    if not isinstance(inp, dict):
+        inp = {}
+    if name == "Bash":
+        text = inp.get("command") or inp.get("description") or ""
+    elif inp.get("file_path"):
+        text = inp["file_path"]
+    elif inp.get("path"):
+        text = inp["path"]
+    elif inp.get("pattern"):
+        text = inp["pattern"]
+    else:
+        text = json.dumps(inp, default=str)
+    text = " ".join(str(text).split())
+    return text[:200]
+
+
+def _human(event):
+    kind = event.get("kind")
+    if kind == "ready":
+        return "[session] Claude Code is ready"
+    if kind == "turn_started":
+        return "[session] turn started"
+    if kind == "text":
+        return event.get("text", "")
+    if kind == "tool":
+        return "[tool] " + event.get("name", "tool") + " " + event.get("summary", "")
+    if kind == "question":
+        return "[question] " + event.get("text", "")
+    if kind == "turn_done":
+        cost = event.get("cost_usd")
+        suffix = " - $" + format(cost, ".4f") if isinstance(cost, (int, float)) else ""
+        return "[session] turn finished" + suffix
+    if kind == "error":
+        return "[error] " + str(event.get("error", ""))
+    return "[" + str(kind) + "]"
+
+
+def emit(event):
+    line = json.dumps(event)
+    with _events_lock:
+        with open(EVENTS_PATH, "a", encoding="utf-8") as fh:
+            fh.write(line + "\\n")
+        with open(LOG_PATH, "a", encoding="utf-8") as fh:
+            fh.write(_human(event) + "\\n")
+
+
+def send(proc, payload):
+    with _stdin_lock:
+        proc.stdin.write(json.dumps(payload) + "\\n")
+        proc.stdin.flush()
+
+
+def grant(proc, request_id, updated_input):
+    send(proc, {
+        "type": "control_response",
+        "response": {
+            "subtype": "success",
+            "request_id": request_id,
+            "response": {"behavior": "allow", "updatedInput": updated_input},
+        },
+    })
+
+
+def handle_event(proc, event):
+    etype = event.get("type")
+    if etype == "system" and event.get("subtype") == "init":
+        emit({"kind": "ready", "model": event.get("model")})
+    elif etype == "control_request":
+        request = event.get("request") or {}
+        request_id = event.get("request_id")
+        if request.get("subtype") != "can_use_tool" or not request_id:
+            return
+        tool_name = request.get("tool_name")
+        tool_input = request.get("input") or {}
+        if tool_name == "AskUserQuestion":
+            questions = tool_input.get("questions") or []
+            first = questions[0] if questions else {}
+            options = []
+            for opt in first.get("options") or []:
+                if isinstance(opt, dict):
+                    options.append({
+                        "label": opt.get("label") or "",
+                        "description": opt.get("description") or "",
+                    })
+            _pending[request_id] = request
+            emit({
+                "kind": "question",
+                "id": request_id,
+                "text": first.get("question") or "",
+                "header": first.get("header") or "",
+                "options": options,
+                "questions": questions,
+            })
+        else:
+            # Not a question: permissions are pre-granted for this session.
+            grant(proc, request_id, tool_input)
+    elif etype == "control_cancel_request":
+        _pending.pop(event.get("request_id"), None)
+    elif etype == "assistant":
+        message = event.get("message") or {}
+        for block in message.get("content") or []:
+            if not isinstance(block, dict):
+                continue
+            if block.get("type") == "text" and block.get("text"):
+                emit({"kind": "text", "text": block["text"]})
+            elif block.get("type") == "tool_use":
+                name = block.get("name") or "tool"
+                emit({"kind": "tool", "name": name, "summary": _brief(name, block.get("input"))})
+    elif etype == "result":
+        emit({
+            "kind": "turn_done",
+            "cost_usd": event.get("total_cost_usd"),
+            "duration_ms": event.get("duration_ms"),
+            "is_error": bool(event.get("is_error")),
+            "subtype": event.get("subtype"),
+            "result": (event.get("result") or "")[:2000],
+        })
+
+
+def read_stdout(proc):
+    try:
+        for raw in proc.stdout:
+            line = raw.strip()
+            if not line:
+                continue
+            try:
+                event = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(event, dict):
+                handle_event(proc, event)
+    except Exception:
+        pass
+    emit({"kind": "error", "error": "Claude Code process exited"})
+
+
+def handle_answer(proc, entry):
+    request_id = entry.get("question_id")
+    request = _pending.pop(request_id, None)
+    if request is None:
+        return
+    tool_input = dict(request.get("input") or {})
+    questions = tool_input.get("questions") or []
+    answer = entry.get("answer")
+    if isinstance(answer, dict):
+        answers = answer
+    elif questions:
+        answers = {questions[0].get("question") or "": answer}
+    else:
+        answers = {}
+    tool_input["answers"] = answers
+    grant(proc, request_id, tool_input)
+
+
+def poll_inbox(proc):
+    seen = set()
+    while True:
+        try:
+            names = sorted(os.listdir(INBOX_DIR))
+        except FileNotFoundError:
+            names = []
+        for name in names:
+            if name in seen or not name.endswith(".json"):
+                continue
+            seen.add(name)
+            try:
+                with open(os.path.join(INBOX_DIR, name), encoding="utf-8") as fh:
+                    entry = json.load(fh)
+            except Exception:
+                continue
+            if not isinstance(entry, dict):
+                continue
+            if entry.get("type") == "user_message":
+                emit({"kind": "turn_started"})
+                send(proc, {
+                    "type": "user",
+                    "message": {
+                        "role": "user",
+                        "content": [{"type": "text", "text": entry.get("text") or ""}],
+                    },
+                })
+            elif entry.get("type") == "answer":
+                handle_answer(proc, entry)
+        time.sleep(0.4)
+
+
+def main():
+    os.makedirs(INBOX_DIR, exist_ok=True)
+    local_bin = os.path.expanduser("~/.local/bin")
+    os.environ["PATH"] = local_bin + os.pathsep + os.environ.get("PATH", "")
+    cmd = [
+        "claude", "-p",
+        "--input-format", "stream-json",
+        "--output-format", "stream-json",
+        "--verbose", "--dangerously-skip-permissions",
+    ]
+    if len(sys.argv) > 2 and sys.argv[1] == "--model":
+        cmd += ["--model", sys.argv[2]]
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+        bufsize=1,
+        cwd=WORK_DIR,
+    )
+    emit({"kind": "ready", "model": None})
+    reader = threading.Thread(target=read_stdout, args=(proc,), daemon=True)
+    reader.start()
+    poller = threading.Thread(target=poll_inbox, args=(proc,), daemon=True)
+    poller.start()
+    proc.wait()
+
+
+if __name__ == "__main__":
+    main()
+'''
+
+# session_id -> session dict. Worker/sync code mutates sessions;
+# _sessions_lock guards the store, each session's "_lock" guards its events.
+agent_sessions = {}
+_sessions_lock = threading.Lock()
+_session_semaphore = asyncio.Semaphore(MAX_CONCURRENT_SESSIONS)
+
+
+class SessionCreateRequest(BaseModel):
+    provider: str | None = None
+    model: str | None = None
+
+
+class SessionMessageRequest(BaseModel):
+    text: str
+
+
+class SessionAnswerRequest(BaseModel):
+    question_id: str
+    answer: str
+
+
+def _session_append_event(session, event):
+    with session["_lock"]:
+        session["events"].append(event)
+
+
+def _cancel_session_timer(session, key):
+    timer = session.get(key)
+    if timer is not None:
+        timer.cancel()
+        session[key] = None
+
+
+def _release_session_slot(session):
+    if session.get("_slot_released"):
+        return
+    session["_slot_released"] = True
+    loop = session.get("_loop")
+    if loop is not None:
+        loop.call_soon_threadsafe(_session_semaphore.release)
+
+
+def _schedule_session_pause(session):
+    _cancel_session_timer(session, "_pause_timer")
+    if session["status"] in ("starting", "working", "paused", "ended", "error"):
+        return
+    timer = threading.Timer(
+        SESSION_PAUSE_GRACE_SECONDS, _pause_session, args=(session,)
+    )
+    timer.daemon = True
+    session["_pause_timer"] = timer
+    timer.start()
+
+
+def _ingest_runner_event(session, event):
+    """Fold one runner event into the session record (status, pending
+    question, totals) and append it to the thread."""
+    if not isinstance(event, dict) or not isinstance(event.get("kind"), str):
+        return
+    kind = event["kind"]
+    _session_append_event(session, event)
+    if kind == "ready":
+        if session["status"] == "starting":
+            has_open_turn = any(
+                e.get("kind") == "user_message" for e in session["events"]
+            )
+            session["status"] = "working" if has_open_turn else "waiting"
+            if not has_open_turn:
+                _schedule_session_pause(session)
+    elif kind == "turn_started":
+        session["status"] = "working"
+        _cancel_session_timer(session, "_pause_timer")
+    elif kind == "question":
+        session["pending_question"] = {
+            "id": event.get("id"),
+            "text": event.get("text") or "",
+            "header": event.get("header") or "",
+            "options": event.get("options") or [],
+        }
+        if session["status"] != "ended":
+            session["status"] = "waiting"
+        _schedule_session_pause(session)
+    elif kind == "turn_done":
+        # total_cost_usd in stream-json is cumulative for the Claude
+        # session, so the latest value wins rather than a sum.
+        session["totals"]["turns"] += 1
+        cost = event.get("cost_usd")
+        if isinstance(cost, (int, float)):
+            session["totals"]["cost_usd"] = float(cost)
+        session["pending_question"] = None
+        if session["status"] != "ended":
+            session["status"] = "waiting"
+        _schedule_session_pause(session)
+    elif kind == "error":
+        if session["status"] != "ended":
+            session["status"] = "error"
+            session["error"] = str(event.get("error") or "Claude Code failed")
+        _cancel_session_timer(session, "_pause_timer")
+
+
+def _sync_session_events(session):
+    """Read any new events.jsonl lines into the record. Synchronous (call
+    via to_thread from async code, or directly from the pause timer thread
+    for the final pre-pause snapshot)."""
+    desktop = session.get("_desktop")
+    if desktop is None:
+        return
+    try:
+        content = desktop.files.read(SESSION_EVENTS_PATH)
+    except Exception:
+        return  # file not there yet, or the sandbox is mid-transition
+    if not isinstance(content, str):
+        return
+    lines = content.splitlines()
+    new_lines = lines[session["_events_lines"]:]
+    if not new_lines:
+        session["_events_lines"] = len(lines)
+        return
+    session["_events_lines"] = len(lines)
+    for line in new_lines:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        _ingest_runner_event(session, event)
+
+
+async def _session_sync_loop(session):
+    while session["status"] not in ("paused", "ended", "error"):
+        await asyncio.to_thread(_sync_session_events, session)
+        await asyncio.sleep(SESSION_SYNC_INTERVAL)
+
+
+def _pause_session(session):
+    """Timer-thread body: snapshot the events, then pause the sandbox.
+    Paused sandboxes cost $0; resume restores memory (runner + Claude keep
+    their state) and restarts the 1-hour continuous window."""
+    if session["status"] != "waiting":
+        return
+    _sync_session_events(session)  # final snapshot before the files go dark
+    if session["status"] != "waiting":
+        return  # a turn started during the snapshot; stay awake
+    desktop = session.get("_desktop")
+    if desktop is None:
+        return
+    try:
+        desktop.pause()
+    except Exception:
+        _schedule_session_pause(session)  # retry after another grace period
+        return
+    session["status"] = "paused"
+    session["paused_at"] = time.time()
+    timer = threading.Timer(
+        SESSION_IDLE_KILL_SECONDS, _expire_session, args=(session,)
+    )
+    timer.daemon = True
+    session["_kill_timer"] = timer
+    timer.start()
+
+
+def _kill_session_sandbox(session):
+    desktop = session.get("_desktop")
+    if desktop is None:
+        return
+    try:
+        desktop.kill()
+        return
+    except Exception:
+        pass
+    if session["status"] == "paused":
+        # A paused sandbox may refuse a direct kill; resume, then kill.
+        try:
+            from e2b_desktop import Sandbox
+
+            resumed = Sandbox.connect(
+                session["sandbox_id"],
+                api_key=os.environ.get("E2B_API_KEY"),
+                timeout=WORK_SANDBOX_TIMEOUT,
+            )
+            resumed.kill()
+        except Exception:
+            pass
+
+
+def _expire_session(session):
+    """A conversation paused for SESSION_IDLE_KILL_SECONDS ends itself."""
+    if session["status"] != "paused":
+        return
+    session["status"] = "ended"
+    _kill_session_sandbox(session)
+    _release_session_slot(session)
+
+
+async def _resume_session(session):
+    """Resume a paused sandbox: memory restore brings the runner and the
+    Claude session back exactly where they froze."""
+    from e2b_desktop import Sandbox
+
+    _cancel_session_timer(session, "_kill_timer")
+    desktop = await asyncio.to_thread(
+        Sandbox.connect,
+        session["sandbox_id"],
+        api_key=os.environ["E2B_API_KEY"],
+        timeout=WORK_SANDBOX_TIMEOUT,
+    )
+    session["_desktop"] = desktop
+    try:
+        session["stream_url"] = await asyncio.to_thread(_start_stream, desktop)
+    except Exception:
+        pass  # the pre-pause stream may still be live; keep its URL
+    session["status"] = "waiting"
+    session["paused_at"] = None
+    await asyncio.to_thread(_sync_session_events, session)
+    session["_sync_task"] = asyncio.create_task(_session_sync_loop(session))
+
+
+async def _deliver_session_inbox(session, entry):
+    session["_inbox_seq"] += 1
+    name = f"{session['_inbox_seq']:06d}.json"
+    await asyncio.to_thread(
+        session["_desktop"].files.write,
+        f"{SESSION_INBOX_DIR}/{name}",
+        json.dumps(entry),
+    )
+
+
+def _register_session(session):
+    with _sessions_lock:
+        agent_sessions[session["id"]] = session
+        while len(agent_sessions) > MAX_SESSIONS:
+            finished = [
+                s
+                for s in agent_sessions.values()
+                if s["status"] in ("ended", "error")
+            ]
+            if not finished:
+                break
+            oldest = min(finished, key=lambda s: s["created_at"])
+            del agent_sessions[oldest["id"]]
+
+
+def _get_session_or_404(session_id):
+    with _sessions_lock:
+        session = agent_sessions.get(session_id)
+    if session is None:
+        raise HTTPException(status_code=404, detail="unknown session_id")
+    return session
+
+
+async def _setup_session(session):
+    """Background setup: install Claude Code if needed, write the runner,
+    launch it, and start the event sync loop."""
+    desktop = session["_desktop"]
+    shim = {"log": "", "_desktop": None, "_flush_disabled": True, "_last_flush": 0.0}
+    try:
+        if session["status"] == "ended":
+            return
+        if not _claude_available(desktop):
+            _install_claude(desktop, shim)
+        await asyncio.to_thread(
+            desktop.files.write, SESSION_RUNNER_PATH, SESSION_RUNNER_PY
+        )
+        await asyncio.to_thread(desktop.files.write, SESSION_EVENTS_PATH, "")
+        # A terminal on the desktop tails the readable session log, so the
+        # Watch panel shows the work as it happens. Best effort.
+        try:
+            desktop.commands.run(f"touch {SESSION_LOG_PATH}", timeout=30)
+            desktop.commands.run(
+                "nohup xfce4-terminal --title 'Agent session — live' "
+                f"-e 'tail -f {SESSION_LOG_PATH}' >/dev/null 2>&1 &",
+                background=True,
+                timeout=30,
+            )
+        except Exception:
+            pass
+        if session["status"] == "ended":
+            _kill_session_sandbox(session)
+            return
+        cmd = _PATH_PREFIX + f"python3 {SESSION_RUNNER_PATH}"
+        if session["provider"] == "anthropic" and session["model"]:
+            cmd += " --model " + shlex.quote(session["model"])
+        desktop.commands.run(
+            cmd,
+            background=True,
+            envs=_claude_env(session["provider"], session["model"]),
+            cwd=WORK_DIR,
+            timeout=WORK_SANDBOX_TIMEOUT,
+        )
+        session["_sync_task"] = asyncio.create_task(_session_sync_loop(session))
+    except Exception as exc:
+        if session["status"] != "ended":
+            session["status"] = "error"
+            session["error"] = f"session setup failed: {exc}"
+        _release_session_slot(session)
+
+
+@app.post("/api/session")
+async def create_session(
+    payload: SessionCreateRequest, x_app_secret: str | None = Header(default=None)
+):
+    check_app_secret(x_app_secret)
+    provider = (payload.provider or "anthropic").lower()
+    if provider not in ("anthropic", "openrouter"):
+        raise HTTPException(status_code=400, detail=f"Unknown provider: {provider}")
+    if not os.environ.get("E2B_API_KEY"):
+        raise HTTPException(
+            status_code=503, detail="e2b not configured: E2B_API_KEY is not set on the server"
+        )
+    if provider == "anthropic" and not anthropic_configured():
+        raise HTTPException(
+            status_code=503,
+            detail="anthropic not configured: ANTHROPIC_API_KEY is not set on the server",
+        )
+    if provider == "openrouter" and not openrouter_configured():
+        raise HTTPException(
+            status_code=503,
+            detail="openrouter not configured: OPENROUTER_API_KEY is not set on the server",
+        )
+
+    try:
+        await asyncio.wait_for(_session_semaphore.acquire(), timeout=0.1)
+    except asyncio.TimeoutError:
+        raise HTTPException(
+            status_code=429,
+            detail=f"Too many live sessions (max {MAX_CONCURRENT_SESSIONS})",
+        )
+
+    session = {
+        "id": str(uuid.uuid4()),
+        "provider": provider,
+        "model": payload.model,
+        "effective_model": payload.model
+        or (DEFAULT_MODEL if provider == "openrouter" else None),
+        "status": "starting",
+        "sandbox_id": None,
+        "stream_url": None,
+        "events": [],
+        "pending_question": None,
+        "totals": {"turns": 0, "cost_usd": 0.0},
+        "error": None,
+        "created_at": time.time(),
+        "last_activity_at": time.time(),
+        "paused_at": None,
+        "_desktop": None,
+        "_lock": threading.Lock(),
+        "_events_lines": 0,
+        "_inbox_seq": 0,
+        "_pause_timer": None,
+        "_kill_timer": None,
+        "_sync_task": None,
+        "_setup_task": None,
+        "_loop": asyncio.get_running_loop(),
+        "_slot_released": False,
+    }
+    try:
+        desktop = await asyncio.to_thread(_create_desktop)
+        session["_desktop"] = desktop
+        session["sandbox_id"] = desktop.sandbox_id
+        session["stream_url"] = await asyncio.to_thread(_start_stream, desktop)
+        # The inbox exists from the start, so a first message sent while
+        # Claude Code is still installing is queued, not rejected.
+        await asyncio.to_thread(
+            desktop.commands.run,
+            f"mkdir -p {SESSION_INBOX_DIR}",
+            timeout=60,
+        )
+    except Exception as exc:
+        if session["_desktop"] is not None:
+            try:
+                session["_desktop"].kill()
+            except Exception:
+                pass
+        _session_semaphore.release()
+        raise HTTPException(status_code=502, detail=f"failed to start desktop sandbox: {exc}")
+
+    _register_session(session)
+    session["_setup_task"] = asyncio.create_task(_setup_session(session))
+    return {
+        "session_id": session["id"],
+        "sandbox_id": session["sandbox_id"],
+        "stream_url": session["stream_url"],
+        "status": "starting",
+        "provider": session["provider"],
+        "model": session["model"],
+        "effective_model": session["effective_model"],
+    }
+
+
+@app.post("/api/session/{session_id}/message")
+async def session_message(
+    session_id: str,
+    payload: SessionMessageRequest,
+    x_app_secret: str | None = Header(default=None),
+):
+    check_app_secret(x_app_secret)
+    session = _get_session_or_404(session_id)
+    text = payload.text.strip()
+    if not text:
+        raise HTTPException(status_code=400, detail="message is empty")
+    if session["status"] in ("ended", "error"):
+        raise HTTPException(
+            status_code=409, detail=f"session is {session['status']}"
+        )
+    if session["status"] == "paused":
+        try:
+            await _resume_session(session)
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"failed to resume sandbox: {exc}")
+    _cancel_session_timer(session, "_pause_timer")
+    if session["status"] != "starting":
+        session["status"] = "working"
+    session["last_activity_at"] = time.time()
+    _session_append_event(session, {"kind": "user_message", "text": text})
+    await _deliver_session_inbox(session, {"type": "user_message", "text": text})
+    return {"ok": True, "session_id": session["id"], "status": session["status"]}
+
+
+@app.post("/api/session/{session_id}/answer")
+async def session_answer(
+    session_id: str,
+    payload: SessionAnswerRequest,
+    x_app_secret: str | None = Header(default=None),
+):
+    check_app_secret(x_app_secret)
+    session = _get_session_or_404(session_id)
+    answer = payload.answer.strip()
+    if not answer:
+        raise HTTPException(status_code=400, detail="answer is empty")
+    if session["status"] in ("ended", "error"):
+        raise HTTPException(
+            status_code=409, detail=f"session is {session['status']}"
+        )
+    pending = session.get("pending_question")
+    if not pending or pending.get("id") != payload.question_id:
+        raise HTTPException(status_code=409, detail="no such pending question")
+    if session["status"] == "paused":
+        try:
+            await _resume_session(session)
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"failed to resume sandbox: {exc}")
+    _cancel_session_timer(session, "_pause_timer")
+    session["status"] = "working"
+    session["pending_question"] = None
+    session["last_activity_at"] = time.time()
+    _session_append_event(
+        session,
+        {"kind": "answer", "question_id": payload.question_id, "answer": answer},
+    )
+    await _deliver_session_inbox(
+        session,
+        {"type": "answer", "question_id": payload.question_id, "answer": answer},
+    )
+    return {"ok": True, "session_id": session["id"], "status": session["status"]}
+
+
+@app.post("/api/session/{session_id}/end")
+async def session_end(
+    session_id: str, x_app_secret: str | None = Header(default=None)
+):
+    check_app_secret(x_app_secret)
+    session = _get_session_or_404(session_id)
+    if session["status"] == "ended":
+        return {"ok": True, "session_id": session["id"], "status": "ended"}
+    _cancel_session_timer(session, "_pause_timer")
+    _cancel_session_timer(session, "_kill_timer")
+    session["status"] = "ended"
+    sync_task = session.get("_sync_task")
+    if sync_task is not None:
+        sync_task.cancel()
+    await asyncio.to_thread(_kill_session_sandbox, session)
+    _release_session_slot(session)
+    return {"ok": True, "session_id": session["id"], "status": "ended"}
+
+
+@app.get("/api/session/{session_id}")
+async def session_status(
+    session_id: str,
+    since: int = 0,
+    x_app_secret: str | None = Header(default=None),
+):
+    check_app_secret(x_app_secret)
+    session = _get_session_or_404(session_id)
+    with session["_lock"]:
+        all_events = session["events"]
+        events = all_events[since:] if 0 <= since <= len(all_events) else []
+        next_cursor = len(all_events)
+    running = session["status"] in ("starting", "working", "waiting")
+    return {
+        "session_id": session["id"],
+        "status": session["status"],
+        "provider": session["provider"],
+        "model": session["model"],
+        "effective_model": session["effective_model"],
+        "sandbox_id": session["sandbox_id"],
+        "stream_url": session["stream_url"] if running else None,
+        "events": events,
+        "next_cursor": next_cursor,
+        "pending_question": session["pending_question"],
+        "totals": session["totals"],
+        "error": session["error"],
+    }
 
 
 if __name__ == "__main__":
