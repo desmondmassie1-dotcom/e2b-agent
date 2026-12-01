@@ -1908,6 +1908,7 @@ class RuntimeSessionRequest(BaseModel):
     agent_id: str | None = None
     context: str | None = None
     objectives: str | None = None
+    resume_state: str | None = None
 
 
 def _compose_runtime_brief(payload):
@@ -1932,6 +1933,22 @@ def _compose_runtime_brief(payload):
     objectives = (payload.objectives or "").strip()
     if objectives:
         lines += ["", "THE ORGANIZATION'S OBJECTIVES", objectives]
+    resume_state = (payload.resume_state or "").strip()
+    if resume_state:
+        # A resumed run (Phase 6): the app composed the recorded
+        # step state from the run's records. The agent continues
+        # THIS run — completed steps are done, not a template for
+        # a fresh plan.
+        lines += [
+            "",
+            "RESUMING THIS RUN",
+            "This run was already started and has recorded work — you are continuing it, not starting over.",
+            "The state below comes from the run's own step records. Steps listed as complete are done:",
+            "do not redo them. Continue from the steps still open, keep the record current as you work,",
+            "and close the run through the bridge when the objective is met.",
+            "",
+            resume_state,
+        ]
     lines += [
         "",
         "HOW TO WORK THIS RUN",
