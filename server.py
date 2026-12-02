@@ -1378,12 +1378,23 @@ if __name__ == "__main__":
 
 # The runtime bridge CLI, written into the sandbox at runtime-session
 # setup (Agentic Runtime V1, Phase 1). The agent runs it like any
-# other tool: `python3 archetype-bridge.py <op> '<json input>'`. It
-# reads the run's capability token and the app URL from the session
-# environment and calls the app's tool bridge (POST /api/runtime/tool
-# with the x-run-token header), printing the JSON result. The token
-# is a scoped capability — one run, one organization, expiring — not
-# a provider key or a sandbox credential; the CLI never prints it.
+# other tool. It reads the run's capability token and the app URL
+# from the session environment and calls the app's tool bridge
+# (POST /api/runtime/tool with the x-run-token header), printing the
+# JSON result. The token is a scoped capability — one run, one
+# organization, expiring — not a provider key or a sandbox
+# credential; the CLI never prints it.
+#
+# Input ergonomics (acceptance round 2, 2026-12-01): the original
+# form — `archetype-bridge.py <op> '<json input>'` — made the agent
+# shell-quote a JSON document on every call, and a weaker model
+# failed at exactly that, repeatedly, without ever landing a call.
+# The CLI now accepts the JSON on stdin (`<op> --stdin`, taught with
+# a heredoc in the runtime brief) or from a file (`<op> @input.json`)
+# so no quoting is ever required; the inline form still works. And
+# when input cannot be parsed, the error answers with the correct
+# invocation shape and a minimal example for that op, so the next
+# attempt is a copy of a working call rather than another guess.
 RUNTIME_BRIDGE_CLI_PY = '''#!/usr/bin/env python3
 import json
 import os
@@ -1396,6 +1407,52 @@ OPS = [
     "listEntities", "getEntity", "writeStep", "completeRun", "failRun",
 ]
 
+EXAMPLES = {
+    "createAgent": {"name": "<agent name>", "role": "<what the agent does>"},
+    "updateAgent": {"id": "<agent id>", "instructions": "<new instructions>"},
+    "createTask": {"title": "<task title>", "owner": "<who is responsible>", "owner_type": "ai"},
+    "updateTask": {"id": "<task id>", "status": "complete"},
+    "listEntities": {"entity": "Task"},
+    "getEntity": {"entity": "Task", "id": "<record id>"},
+    "writeStep": {"title": "<step title>"},
+    "completeRun": {"result_summary": "<what was done and how it was checked>"},
+    "failRun": {"reason": "<why the run cannot finish>"},
+}
+
+
+def usage_for(op):
+    return (
+        "python3 archetype-bridge.py %s --stdin  (send the JSON on stdin, e.g. with a heredoc) "
+        "or: python3 archetype-bridge.py %s @input.json  (the JSON in a file)" % (op, op)
+    )
+
+
+def fail(message, op=None):
+    payload = {"ok": False, "error": message}
+    if op in EXAMPLES:
+        payload["usage"] = usage_for(op)
+        payload["example_input"] = EXAMPLES[op]
+    print(json.dumps(payload))
+    return 2
+
+
+def read_input(argv):
+    # (raw_text, error) — the JSON arrives inline (the original
+    # form), on stdin (--stdin), or from a file (@path). Stdin and
+    # file exist so the JSON never has to survive shell quoting.
+    if len(argv) < 3:
+        return "{}", None
+    arg = argv[2]
+    if arg == "--stdin":
+        return sys.stdin.read(), None
+    if arg.startswith("@"):
+        try:
+            with open(arg[1:], "r", encoding="utf-8") as handle:
+                return handle.read(), None
+        except Exception as exc:
+            return None, "could not read the input file %s: %s" % (arg[1:], exc)
+    return arg, None
+
 
 def main(argv):
     app_url = os.environ.get("ARCHETYPE_APP_URL", "").rstrip("/")
@@ -1404,15 +1461,16 @@ def main(argv):
         print(json.dumps({"ok": False, "error": "ARCHETYPE_APP_URL / ARCHETYPE_RUN_TOKEN are not set in this session."}))
         return 2
     if len(argv) < 2 or argv[1] not in OPS:
-        print(json.dumps({\"ok\": False, \"error\": \"usage: archetype-bridge.py <op> '<json input>'\", \"ops\": OPS, \"help\": \"createTask and updateTask accept the assignment fields owner (who is responsible) and owner_type: 'human' or 'ai'\"}))
+        print(json.dumps({"ok": False, "error": "unknown operation — usage: archetype-bridge.py <op> --stdin (JSON on stdin) or archetype-bridge.py <op> @input.json", "ops": OPS, "help": "createTask and updateTask accept the assignment fields owner (who is responsible) and owner_type: 'human' or 'ai'"}))
         return 2
     op = argv[1]
-    raw = argv[2] if len(argv) > 2 else "{}"
+    raw, read_error = read_input(argv)
+    if read_error:
+        return fail(read_error, op)
     try:
         data = json.loads(raw)
     except Exception:
-        print(json.dumps({"ok": False, "error": "the input argument is not valid JSON"}))
-        return 2
+        return fail("the input was not valid JSON — do not wrap JSON in quotes on the command line; pass it on stdin or from a file instead", op)
     body = json.dumps({"op": op, "input": data}).encode()
     req = urllib.request.Request(app_url + "/api/runtime/tool", data=body, method="POST")
     req.add_header("content-type", "application/json")
@@ -1956,11 +2014,21 @@ def _compose_runtime_brief(payload):
     lines += [
         "",
         "HOW TO WORK THIS RUN",
-        "1. Plan first: record the steps of your plan with the bridge CLI before you start executing:",
-        "   python3 archetype-bridge.py writeStep '{\"title\": \"<step>\"}'",
+        "1. Plan first: record the steps of your plan with the bridge CLI before you start executing.",
+        "   Pass the JSON on stdin with a heredoc, exactly in this shape:",
+        "   python3 archetype-bridge.py writeStep --stdin <<'EOF'",
+        "   {\"title\": \"<step>\"}",
+        "   EOF",
         "   Add every step up front; you can add more later as the work becomes clear.",
-        "2. Do every Archetype operation through the bridge CLI (it is in your working directory):",
-        "   python3 archetype-bridge.py <operation> '<json input>'",
+        "2. Do every Archetype operation through the bridge CLI (it is in your working directory).",
+        "   ALWAYS pass the input as JSON on stdin with a heredoc, as in step 1 — never wrap the",
+        "   JSON in quotes on the command line; quoting and escaping are where these calls break.",
+        "   Writing the JSON to a file and calling `python3 archetype-bridge.py <operation> @input.json`",
+        "   works the same way. If a call answers with a usage or example_input field, follow it",
+        "   exactly — it is showing you the working shape for that operation. Example:",
+        "   python3 archetype-bridge.py createTask --stdin <<'EOF'",
+        "   {\"title\": \"<task title>\", \"owner\": \"<who is responsible>\", \"owner_type\": \"ai\"}",
+        "   EOF",
         "   Operations: createAgent, updateAgent, createTask, updateTask, listEntities, getEntity, writeStep, completeRun, failRun.",
         "   listEntities / getEntity accept entity names: Organization, Agent, Task, Workflow, RuntimeRun, RuntimeStep.",
         "   createTask takes the assignment at create: owner (the person or agent responsible) and owner_type —",
@@ -1975,8 +2043,14 @@ def _compose_runtime_brief(payload):
         "   the step's detail, take a different approach as a new step, or escalate with failRun and the",
         "   explanation instead.",
         "4. Finish through the bridge, not just in chat:",
-        "   - Success: python3 archetype-bridge.py completeRun '{\"result_summary\": \"<what was done and how it was checked>\"}'",
-        "   - Blocked or impossible: python3 archetype-bridge.py failRun '{\"reason\": \"<why>\"}'",
+        "   - Success:",
+        "     python3 archetype-bridge.py completeRun --stdin <<'EOF'",
+        "     {\"result_summary\": \"<what was done and how it was checked>\"}",
+        "     EOF",
+        "   - Blocked or impossible:",
+        "     python3 archetype-bridge.py failRun --stdin <<'EOF'",
+        "     {\"reason\": \"<why>\"}",
+        "     EOF",
         "   Never claim work is done in Archetype unless the bridge confirms it, and never say the run is",
         "   verified — verification is the platform's job, not yours.",
         "   This run may carry a spending budget, which the platform enforces when you call completeRun:",
