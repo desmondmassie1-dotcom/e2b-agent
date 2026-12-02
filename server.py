@@ -36,6 +36,11 @@ Endpoints:
                                   (Build 4: the Watch panel's per-action
                                   evidence; the app uploads it to its own
                                   durable store and persists the URL).
+  GET  /api/session/{id}/artifact/{key} -> one harvested session file's
+                                  bytes (Artifacts Build A: files the agent
+                                  wrote during a turn, harvested at
+                                  turn_done; the app uploads them to its
+                                  durable store and registers a record).
 
 v3 pause rule (product requirement): the desktop PAUSES whenever the agent
 is waiting — on the user, on an answer, or idle past a short grace period —
@@ -49,7 +54,9 @@ hardcoded, never logged, never returned to clients.
 """
 import asyncio
 import json
+import mimetypes
 import os
+import posixpath
 import shlex
 import threading
 import time
@@ -1256,6 +1263,163 @@ def _capture_step_screenshot(session, seq):
         "space_height": space_h,
     }
 
+# --- Session artifacts (Testing & Training Program, Build A) ----------------
+# Files an agent creates in its sandbox used to die with the sandbox:
+# the thread could show a Write's recorded content, but no durable,
+# org-level artifact existed. Now, when a turn ends, the files that
+# turn's Write calls produced are harvested out of the sandbox into
+# a bounded per-session cache, and the turn_done event carries one
+# marker per file:
+#   {state: "harvested", key, name, path, size_bytes, mime_type}
+#     — the bytes are cached server-side under `key`; the app
+#       fetches them (GET /api/session/{id}/artifact/{key}),
+#       uploads them to its durable file store, registers an
+#       AgentArtifact record, and rewrites the marker in the
+#       persisted event into the durable reference.
+#   {state: "failed", name, path, failure_reason}
+#     — the file could not be harvested (outside the working
+#       directory, over the size cap, the session cache full, or
+#       unreadable). Failures are recorded, never silent, so the
+#       app can register the failed record and the thread can mark
+#       the file truthfully.
+# Confinement: a Write path counts only when it resolves (relative
+# paths resolve against WORK_DIR, the agent process's cwd; the
+# result is normalized) to a location under WORK_DIR and outside
+# SESSION_DIR — the harness's own files (event log, runner, inbox,
+# the user's uploaded attachments) are not agent artifacts. The
+# resolution is lexical (normpath): the sandbox is the agent's own
+# computer, and reads go through its files API.
+# Serving an artifact through the route DROPS it from the cache:
+# the app uploads the bytes immediately after fetching, so the slot
+# frees for later files and a long session's cache stays bounded by
+# what is awaiting pickup, not by everything it ever wrote.
+ARTIFACT_MAX_FILE_BYTES = 10 * 1024 * 1024  # per-file harvest cap
+ARTIFACT_MAX_PER_SESSION = 25  # cached files awaiting pickup, per session
+
+
+def _resolve_harvest_path(raw_path):
+    """Confine a Write tool's file_path to the session's working
+    directory (see the block comment above). Returns the resolved
+    absolute path, or None when the path escapes confinement."""
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        return None
+    candidate = raw_path.strip()
+    if not candidate.startswith("/"):
+        candidate = posixpath.join(WORK_DIR, candidate)
+    resolved = posixpath.normpath(candidate)
+    if resolved != WORK_DIR and not resolved.startswith(WORK_DIR + "/"):
+        return None
+    if resolved == SESSION_DIR or resolved.startswith(SESSION_DIR + "/"):
+        return None
+    return resolved
+
+
+def _sandbox_file_size(desktop, path):
+    """The sandbox files API's size for one path, when it can say:
+    an int byte count, or None when the API cannot report one (the
+    caller then reads and measures instead). Never raises."""
+    files = getattr(desktop, "files", None)
+    get_info = getattr(files, "get_info", None) if files is not None else None
+    if get_info is None:
+        return None
+    try:
+        info = get_info(path)
+    except Exception:
+        return None
+    size = getattr(info, "size", None)
+    if size is None and isinstance(info, dict):
+        size = info.get("size")
+    return int(size) if isinstance(size, (int, float)) and size >= 0 else None
+
+
+def _read_sandbox_file(desktop, path):
+    """Read one sandbox file's bytes through the desktop files API.
+    Prefers the bytes format; a text result is encoded back to
+    bytes. Raises whatever the API raises — the caller turns any
+    failure into a failed harvest entry for that file."""
+    files = getattr(desktop, "files", None)
+    if files is None:
+        raise RuntimeError("the sandbox has no files API")
+    try:
+        data = files.read(path, format="bytes")
+    except TypeError:
+        data = files.read(path)
+    if isinstance(data, str):
+        return data.encode("utf-8")
+    if isinstance(data, (bytes, bytearray)):
+        return bytes(data)
+    raise RuntimeError("the sandbox returned an unreadable file")
+
+
+def _harvest_turn_artifacts(session):
+    """Harvest the files the ending turn's Write calls produced
+    into the session's artifact cache and return the marker list
+    for the turn_done event (see the block comment). One marker per
+    distinct resolved path — a file written twice in a turn is
+    harvested once, at its final content. Nothing here may raise
+    or materially slow the turn: reads are size-capped, and every
+    failure becomes a recorded "failed" marker."""
+    writes = session.get("_turn_writes") or []
+    session["_turn_writes"] = []
+    if not writes:
+        return []
+    desktop = session.get("_desktop")
+    cache = session.setdefault("_artifacts", {})
+    markers = []
+    seen = set()
+    for raw_path in writes:
+        resolved = _resolve_harvest_path(raw_path)
+        display = resolved if resolved is not None else (raw_path or "").strip()
+        name = posixpath.basename(display) or "file"
+
+        def failed(reason):
+            markers.append(
+                {"state": "failed", "name": name, "path": raw_path, "failure_reason": reason}
+            )
+
+        if resolved is None:
+            failed("the file is outside the session's working directory")
+            continue
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        if desktop is None:
+            failed("the session's computer is unavailable")
+            continue
+        if len(cache) >= ARTIFACT_MAX_PER_SESSION:
+            failed(
+                f"this session already has {ARTIFACT_MAX_PER_SESSION} files awaiting pickup"
+            )
+            continue
+        size = _sandbox_file_size(desktop, resolved)
+        if size is not None and size > ARTIFACT_MAX_FILE_BYTES:
+            failed("the file is larger than the 10 MB harvest limit")
+            continue
+        try:
+            data = _read_sandbox_file(desktop, resolved)
+        except Exception as exc:
+            print(f"[session] artifact harvest failed for {resolved}: {exc}")
+            failed("the file could not be read from the sandbox")
+            continue
+        if len(data) > ARTIFACT_MAX_FILE_BYTES:
+            failed("the file is larger than the 10 MB harvest limit")
+            continue
+        key = session.get("_artifact_counter", 0)
+        session["_artifact_counter"] = key + 1
+        mime_type = mimetypes.guess_type(name)[0] or "application/octet-stream"
+        cache[key] = {"data": data, "media_type": mime_type, "name": name}
+        markers.append(
+            {
+                "state": "harvested",
+                "key": key,
+                "name": name,
+                "path": raw_path,
+                "size_bytes": len(data),
+                "mime_type": mime_type,
+            }
+        )
+    return markers
+
 # The runner program, written into the sandbox at session setup. It is kept
 # as a source string so server.py stays a single deployable file; the local
 # stub test extracts this constant and runs it against a fake `claude`.
@@ -1833,6 +1997,24 @@ def _ingest_runner_event(session, event):
                 marker = None
             if marker:
                 event["screenshot"] = marker
+    # Session artifacts (Build A): a Write call's path joins this
+    # turn's harvest list; at turn_done the written files are
+    # harvested into the artifact cache BEFORE the append, so the
+    # turn_done event itself carries the harvest markers — the same
+    # discipline as screenshots: the harvest can never lose the
+    # event, and it is wrapped so it can never raise into ingestion.
+    if kind == "tool" and event.get("name") == "Write":
+        tool_input = event.get("input")
+        file_path = tool_input.get("file_path") if isinstance(tool_input, dict) else None
+        if isinstance(file_path, str) and file_path:
+            session.setdefault("_turn_writes", []).append(file_path)
+    elif kind == "turn_done":
+        try:
+            artifact_markers = _harvest_turn_artifacts(session)
+        except Exception:
+            artifact_markers = []
+        if artifact_markers:
+            event["artifacts"] = artifact_markers
     _session_append_event(session, event)
     if kind == "ready":
         if session["status"] == "starting":
@@ -2294,6 +2476,9 @@ async def _create_v3_session(provider, model, runtime=None):
         "_slot_released": False,
         "_screenshots": {},  # Build 4: event seq -> captured step image bytes
         "_shot_pending": {},  # Build 4: tool_use_id -> capture armed for its result
+        "_artifacts": {},  # Build A: artifact key -> harvested file bytes awaiting pickup
+        "_turn_writes": [],  # Build A: Write paths seen in the current turn
+        "_artifact_counter": 0,  # Build A: next artifact cache key
     }
     try:
         desktop = await asyncio.to_thread(_create_desktop)
@@ -2639,6 +2824,29 @@ async def session_screenshot(
     if not shot:
         raise HTTPException(status_code=404, detail="no screenshot for that step")
     return Response(content=shot["data"], media_type=shot["media_type"])
+
+
+@app.get("/api/session/{session_id}/artifact/{key}")
+async def session_artifact(
+    session_id: str,
+    key: int,
+    x_app_secret: str | None = Header(default=None),
+):
+    """One harvested session file's bytes (Artifacts Build A). The
+    app fetches the files a turn_done event's markers announced,
+    uploads them to its durable file store, and registers an
+    artifact record — the bytes themselves never ride the event
+    stream. Serving POPS the entry: the upload happens immediately
+    after the fetch, so the bounded cache slot frees for later
+    files. An unknown or already-served key is a 404, which the
+    app records as a failed artifact rather than losing the file
+    silently."""
+    check_app_secret(x_app_secret)
+    session = _get_session_or_404(session_id)
+    entry = (session.get("_artifacts") or {}).pop(key, None)
+    if not entry:
+        raise HTTPException(status_code=404, detail="no artifact under that key")
+    return Response(content=entry["data"], media_type=entry["media_type"])
 
 
 @app.get("/api/session/{session_id}")
