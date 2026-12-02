@@ -1173,6 +1173,38 @@ def _brief(name, inp):
     return text[:200]
 
 
+def _bound(value, depth=0):
+    # Bound a tool input for the event log: strings capped, containers
+    # capped in breadth and depth. The full shape survives for ordinary
+    # inputs (the app renders diffs from Edit's old/new strings); a
+    # pathological payload degrades instead of bloating events.jsonl.
+    if isinstance(value, str):
+        return value[:8000]
+    if depth >= 6:
+        return "..."
+    if isinstance(value, dict):
+        return {str(k): _bound(v, depth + 1) for k, v in list(value.items())[:50]}
+    if isinstance(value, list):
+        return [_bound(v, depth + 1) for v in value[:50]]
+    return value
+
+
+def _result_text(content):
+    # Flatten a tool_result content payload (a string, or content
+    # blocks) to bounded plain text for the event log.
+    if isinstance(content, str):
+        return content[:8000]
+    if isinstance(content, list):
+        parts = []
+        for block in content:
+            if isinstance(block, dict) and block.get("type") == "text":
+                parts.append(str(block.get("text") or ""))
+            elif isinstance(block, dict):
+                parts.append("[" + str(block.get("type") or "content") + " omitted]")
+        return "\\n".join(parts)[:8000]
+    return ""
+
+
 def _human(event):
     kind = event.get("kind")
     if kind == "ready":
@@ -1183,6 +1215,10 @@ def _human(event):
         return event.get("text", "")
     if kind == "tool":
         return "[tool] " + event.get("name", "tool") + " " + event.get("summary", "")
+    if kind == "tool_result":
+        return "[result] " + ("error " if event.get("is_error") else "") + event.get("content", "")[:200]
+    if kind == "thinking":
+        return "[thinking] " + event.get("text", "")[:200]
     if kind == "question":
         return "[question] " + event.get("text", "")
     if kind == "turn_done":
@@ -1262,9 +1298,31 @@ def handle_event(proc, event):
                 continue
             if block.get("type") == "text" and block.get("text"):
                 emit({"kind": "text", "text": block["text"]})
+            elif block.get("type") == "thinking" and block.get("thinking"):
+                emit({"kind": "thinking", "text": str(block["thinking"])[:4000]})
             elif block.get("type") == "tool_use":
                 name = block.get("name") or "tool"
-                emit({"kind": "tool", "name": name, "summary": _brief(name, block.get("input"))})
+                emit({
+                    "kind": "tool",
+                    "id": block.get("id") or "",
+                    "name": name,
+                    "summary": _brief(name, block.get("input")),
+                    "input": _bound(block.get("input")),
+                })
+    elif etype == "user":
+        # Tool results ride back as user messages whose content blocks
+        # are tool_result entries, keyed to the call by tool_use_id.
+        message = event.get("message") or {}
+        for block in message.get("content") or []:
+            if not isinstance(block, dict):
+                continue
+            if block.get("type") == "tool_result":
+                emit({
+                    "kind": "tool_result",
+                    "tool_use_id": block.get("tool_use_id") or "",
+                    "is_error": bool(block.get("is_error")),
+                    "content": _result_text(block.get("content")),
+                })
     elif etype == "result":
         emit({
             "kind": "turn_done",
