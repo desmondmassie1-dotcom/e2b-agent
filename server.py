@@ -1091,6 +1091,11 @@ async def video_status(job_id: str, x_app_secret: str | None = Header(default=No
 #
 #   inbox/NNNNNN.json   server -> runner: {"type": "user_message", ...} or
 #                       {"type": "answer", "question_id": ..., "answer": ...}
+#                       A user_message may carry "attachments": files the
+#                       server already placed under session/attachments/
+#                       ({name, media_type, path}) — the runner turns
+#                       images into image content blocks and names the
+#                       rest by path (Build 3).
 #   events.jsonl        runner -> server: normalized thread events
 #                       (turn_started, text, tool, question, turn_done,
 #                       error, ready), one JSON object per line.
@@ -1138,6 +1143,7 @@ SESSION_RUNNER_PY = '''#!/usr/bin/env python3
 # speaking stream-json on stdin/stdout. Pure stdlib. See server.py for the
 # protocol description. Never logs secrets; provider keys arrive via the
 # process environment only.
+import base64
 import json
 import os
 import subprocess
@@ -1389,11 +1395,50 @@ def poll_inbox(proc):
                 continue
             if entry.get("type") == "user_message":
                 emit({"kind": "turn_started"})
+                blocks = [{"type": "text", "text": entry.get("text") or ""}]
+                # Attachments the server placed in the session's
+                # attachments folder (Build 3): an image becomes an
+                # image content block the model can actually see;
+                # any other file is named by its path so the agent
+                # can open it with its tools. A file that cannot be
+                # read is reported in the message, never silently
+                # dropped.
+                file_notes = []
+                for att in entry.get("attachments") or []:
+                    if not isinstance(att, dict):
+                        continue
+                    path = att.get("path") or ""
+                    media = att.get("media_type") or ""
+                    att_name = att.get("name") or "attachment"
+                    if media.startswith("image/") and path:
+                        try:
+                            with open(path, "rb") as fh:
+                                encoded = base64.b64encode(fh.read()).decode("ascii")
+                            blocks.append({
+                                "type": "image",
+                                "source": {"type": "base64", "media_type": media, "data": encoded},
+                            })
+                        except Exception:
+                            blocks.append({
+                                "type": "text",
+                                "text": f"[An attached image ({att_name}) could not be read from the attachments folder.]",
+                            })
+                    elif path:
+                        file_notes.append(f"- {att_name}: {path}")
+                if file_notes:
+                    blocks.append({
+                        "type": "text",
+                        "text": (
+                            "The user attached files, saved on this computer:\\n"
+                            + "\\n".join(file_notes)
+                            + "\\nOpen them with your tools when they are relevant. Audio files arrive the same way: you cannot listen to them directly, but you can inspect or process them with command-line tools."
+                        ),
+                    })
                 send(proc, {
                     "type": "user",
                     "message": {
                         "role": "user",
-                        "content": [{"type": "text", "text": entry.get("text") or ""}],
+                        "content": blocks,
                     },
                 })
             elif entry.get("type") == "answer":
@@ -1403,6 +1448,7 @@ def poll_inbox(proc):
 
 def main():
     os.makedirs(INBOX_DIR, exist_ok=True)
+    os.makedirs(os.path.join(SESSION_DIR, "attachments"), exist_ok=True)
     local_bin = os.path.expanduser("~/.local/bin")
     os.environ["PATH"] = local_bin + os.pathsep + os.environ.get("PATH", "")
     cmd = [
@@ -1568,8 +1614,21 @@ class SessionCreateRequest(BaseModel):
     model: str | None = None
 
 
+class SessionAttachmentIn(BaseModel):
+    # One composer attachment descriptor (Build 3): the app's file
+    # store URL plus the name/MIME the thread renders. The server
+    # fetches the bytes itself and places them in the sandbox; the
+    # descriptor never carries bytes.
+    name: str
+    url: str
+    mime_type: str | None = None
+    kind: str | None = None
+
+
 class SessionMessageRequest(BaseModel):
     text: str
+    attachments: list[SessionAttachmentIn] | None = None
+    mentions: list[dict] | None = None
 
 
 class SessionAnswerRequest(BaseModel):
@@ -1804,6 +1863,118 @@ async def _deliver_session_inbox(session, entry):
         f"{SESSION_INBOX_DIR}/{name}",
         json.dumps(entry),
     )
+
+
+# --- Session attachments (Build 3) -------------------------------------------
+#
+# A message's attachments arrive as descriptors (name + the app
+# file store's https URL). The server fetches the bytes itself —
+# https only, capped, timed out — and writes them into the
+# sandbox's session attachments folder, where the runner picks
+# them up: images become image content blocks the model can see;
+# every other file is named to the agent by its path. A failed
+# fetch or write never fails the message: the text is delivered
+# regardless and the user_message event reports which attachments
+# did not make it, so the thread never pretends a file arrived
+# that did not.
+
+SESSION_ATTACHMENTS_DIR = SESSION_DIR + "/attachments"
+ATTACHMENT_MAX_COUNT = 6
+ATTACHMENT_MAX_BYTES = 8 * 1024 * 1024
+ATTACHMENT_FETCH_TIMEOUT = 30.0
+
+
+def _safe_attachment_filename(name, seq):
+    """A sandbox-safe file name for one attachment: basename only,
+    no separators or control characters, bounded, made unique by
+    the message's inbox sequence number."""
+    base = str(name or "attachment").replace("\\", "/").split("/")[-1]
+    base = "".join(ch if (ch.isalnum() or ch in "._- ") else "_" for ch in base).strip()
+    if not base or base in (".", ".."):
+        base = "attachment"
+    return f"{seq:06d}-{base[:120]}"
+
+
+def _attachment_descriptors(attachments):
+    """The event-facing descriptors for a message's attachments:
+    name, media type, kind and URL, bounded — no bytes, ever."""
+    out = []
+    for att in (attachments or [])[:ATTACHMENT_MAX_COUNT]:
+        name = str(getattr(att, "name", "") or "").strip()
+        url = str(getattr(att, "url", "") or "").strip()
+        if not name or not url:
+            continue
+        # The request vocabulary is mime_type; the event/inbox
+        # vocabulary is media_type. The translation happens here.
+        media = str(getattr(att, "mime_type", "") or "").strip()
+        kind = getattr(att, "kind", None) or ("image" if media.startswith("image/") else "file")
+        out.append({"name": name[:200], "media_type": media[:120], "kind": kind, "url": url[:2000]})
+    return out
+
+
+def _mention_descriptors(mentions):
+    """The event-facing @mention descriptors: type/id/label only,
+    bounded — the expansion context already rode in the text."""
+    out = []
+    for raw in (mentions or [])[:12]:
+        if not isinstance(raw, dict):
+            continue
+        mtype = str(raw.get("type") or "").strip()
+        mid = str(raw.get("id") or "").strip()
+        label = str(raw.get("label") or "").strip()
+        if mtype not in ("agent", "tool", "task", "objective") or not mid or not label:
+            continue
+        out.append({"type": mtype, "id": mid[:120], "label": label[:120]})
+    return out
+
+
+async def _fetch_attachment_bytes(url):
+    """Downloads one attachment's bytes: https only (including
+    after redirects), size-capped, timed out. Raises on any
+    failure; the caller records the attachment as undelivered."""
+    if not url.lower().startswith("https://"):
+        raise ValueError("attachment URL is not https")
+    async with httpx.AsyncClient(timeout=ATTACHMENT_FETCH_TIMEOUT, follow_redirects=True) as client:
+        async with client.stream("GET", url) as response:
+            response.raise_for_status()
+            if not str(response.url).lower().startswith("https://"):
+                raise ValueError("attachment URL redirected away from https")
+            chunks = []
+            total = 0
+            async for chunk in response.aiter_bytes():
+                total += len(chunk)
+                if total > ATTACHMENT_MAX_BYTES:
+                    raise ValueError("attachment is too large")
+                chunks.append(chunk)
+    return b"".join(chunks)
+
+
+async def _place_session_attachments(session, attachments):
+    """Fetches and sandbox-writes every attachment, in order.
+    Returns a list parallel to the input descriptors: an inbox
+    reference ({name, media_type, path}) per placed file, None per
+    failure. Failures are per-file, never fatal to the message."""
+    desktop = session.get("_desktop")
+    placed = []
+    seq = session.get("_inbox_seq", 0) + 1
+    for att in attachments or []:
+        try:
+            if desktop is None:
+                raise ValueError("session has no computer yet")
+            data = await _fetch_attachment_bytes(str(getattr(att, "url", "") or ""))
+            filename = _safe_attachment_filename(getattr(att, "name", ""), seq)
+            path = f"{SESSION_ATTACHMENTS_DIR}/{filename}"
+            await asyncio.to_thread(desktop.files.write, path, data)
+            placed.append(
+                {
+                    "name": str(getattr(att, "name", "") or filename),
+                    "media_type": str(getattr(att, "mime_type", "") or ""),
+                    "path": path,
+                }
+            )
+        except Exception:
+            placed.append(None)
+    return placed
 
 
 def _register_session(session):
@@ -2199,8 +2370,35 @@ async def session_message(
     if session["status"] != "starting":
         session["status"] = "working"
     session["last_activity_at"] = time.time()
-    _session_append_event(session, {"kind": "user_message", "text": text})
-    await _deliver_session_inbox(session, {"type": "user_message", "text": text})
+    # Attachments (Build 3): place what can be placed BEFORE the
+    # inbox delivery, so the runner finds the files when it reads
+    # the message. The event reports each attachment's delivery
+    # honestly; the inbox entry references only the placed files.
+    descriptors = []
+    placed = []
+    raw_attachments = [
+        att
+        for att in (payload.attachments or [])[:ATTACHMENT_MAX_COUNT]
+        if str(getattr(att, "name", "") or "").strip() and str(getattr(att, "url", "") or "").strip()
+    ]
+    if raw_attachments:
+        descriptors = _attachment_descriptors(raw_attachments)
+        placed = await _place_session_attachments(session, raw_attachments)
+    event = {"kind": "user_message", "text": text}
+    if descriptors:
+        event["attachments"] = [
+            {**descriptor, "delivered": bool(placed[index]) if index < len(placed) else False}
+            for index, descriptor in enumerate(descriptors)
+        ]
+    mentions = _mention_descriptors(payload.mentions)
+    if mentions:
+        event["mentions"] = mentions
+    _session_append_event(session, event)
+    inbox_entry = {"type": "user_message", "text": text}
+    delivered = [entry for entry in placed if entry]
+    if delivered:
+        inbox_entry["attachments"] = delivered
+    await _deliver_session_inbox(session, inbox_entry)
     return {"ok": True, "session_id": session["id"], "status": session["status"]}
 
 
