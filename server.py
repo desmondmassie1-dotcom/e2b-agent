@@ -32,6 +32,10 @@ Endpoints:
   POST /api/session/{id}/answer  -> answer a question Claude asked.
   POST /api/session/{id}/end     -> end the conversation, kill the sandbox.
   GET  /api/session/{id}?since=N -> poll status + new thread events.
+  GET  /api/session/{id}/screenshot/{seq} -> one step screenshot's bytes
+                                  (Build 4: the Watch panel's per-action
+                                  evidence; the app uploads it to its own
+                                  durable store and persists the URL).
 
 v3 pause rule (product requirement): the desktop PAUSES whenever the agent
 is waiting — on the user, on an answer, or idle past a short grace period —
@@ -53,7 +57,7 @@ import uuid
 
 import httpx
 from fastapi import FastAPI, Header, HTTPException, Request
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from pydantic import BaseModel
 
 # ---------------------------------------------------------------- cost knobs
@@ -1135,6 +1139,123 @@ SESSION_PAUSE_GRACE_SECONDS = 60  # idle-after-waiting before the sandbox pauses
 SESSION_IDLE_KILL_SECONDS = 2 * 3600  # paused this long -> conversation ends
 SESSION_SYNC_INTERVAL = 1.5  # seconds between events.jsonl polls
 
+# --- Step screenshots (Universal Agent Harness, Build 4) ---------------------
+# The Watch panel's step log shows one screenshot per MEANINGFUL
+# computer action — the screen as evidence, not the interface. The
+# runner's tool stream is Claude Code's ordinary toolset (there is
+# no dedicated computer-use tool wired into sessions), so the
+# trigger set is defined over what the stream actually carries:
+#   - a tool whose name marks it as a computer-use tool ("computer",
+#     "computer_use", "mcp__computer__...", any future wiring), or
+#   - a Bash command that drives the desktop itself: input injection
+#     (xdotool / ydotool / xte), window control (wmctrl), screen
+#     capture tools, GUI/browser launches (google-chrome, chromium,
+#     firefox, xdg-open, gtk-launch), or pyautogui scripts.
+# WebFetch / WebSearch are deliberately NOT triggers: they change
+# nothing on the desktop, so a desktop screenshot after them would
+# misrepresent the evidence. Their steps simply carry no screenshot.
+#
+# Capture happens when the action's tool_result is ingested — the
+# screen AFTER the action, which is the evidence that matters — via
+# the desktop SDK's screenshot(). The event gains a small marker
+# ({state: "captured", width/height of the stored image, and the
+# coordinate space the action's coordinates refer to}); the bytes
+# stay server-side in a bounded per-session cache and the app
+# fetches them by event seq (GET /api/session/{id}/screenshot/{seq}),
+# uploads them to its durable file store, and rewrites the marker
+# into a URL reference before persisting the event. A capture
+# failure never slows or fails the turn: the step just has no
+# screenshot, and the miss is logged here.
+SCREENSHOT_MAX_PER_SESSION = 48  # bounded cache; oldest evicted first
+SCREENSHOT_MAX_WIDTH = 960  # stored images are downscaled to this width
+_DESKTOP_COMMAND_PATTERNS = (
+    "xdotool", "ydotool", "xte ", "wmctrl", "scrot", "gnome-screenshot",
+    "pyautogui", "google-chrome", "chromium", "firefox", "xdg-open",
+    "gtk-launch",
+)
+
+
+def _is_computer_action(name, inp):
+    """The screenshot trigger set, over the runner's tool stream."""
+    tool = name if isinstance(name, str) else ""
+    if "computer" in tool.lower():
+        return True
+    if tool == "Bash" and isinstance(inp, dict):
+        command = inp.get("command")
+        if isinstance(command, str):
+            lowered = command.lower()
+            return any(pattern in lowered for pattern in _DESKTOP_COMMAND_PATTERNS)
+    return False
+
+
+def _prepare_screenshot(raw):
+    """Normalize raw screenshot bytes for storage: returns
+    (data, media_type, stored_w, stored_h, space_w, space_h) or
+    None. With Pillow available the image is downscaled to
+    SCREENSHOT_MAX_WIDTH and re-encoded as JPEG; without it the
+    original PNG rides as-is (its dimensions read from the IHDR
+    header). space_* is the coordinate space action coordinates
+    refer to — the desktop's native resolution — which downscaling
+    must not lose."""
+    if not isinstance(raw, (bytes, bytearray)) or not raw:
+        return None
+    data = bytes(raw)
+    width = height = 0
+    if data[:8] == b"\x89PNG\r\n\x1a\n" and len(data) > 24:
+        width = int.from_bytes(data[16:20], "big")
+        height = int.from_bytes(data[20:24], "big")
+    try:
+        import io
+
+        from PIL import Image
+
+        image = Image.open(io.BytesIO(data)).convert("RGB")
+        space_w, space_h = image.size
+        if space_w > SCREENSHOT_MAX_WIDTH:
+            image = image.resize(
+                (SCREENSHOT_MAX_WIDTH, max(1, round(space_h * SCREENSHOT_MAX_WIDTH / space_w)))
+            )
+        buffer = io.BytesIO()
+        image.save(buffer, "JPEG", quality=72)
+        stored_w, stored_h = image.size
+        return buffer.getvalue(), "image/jpeg", stored_w, stored_h, space_w, space_h
+    except Exception:
+        pass  # no Pillow (or an unreadable image): the PNG rides as-is
+    if width and height:
+        return data, "image/png", width, height, width, height
+    return None
+
+
+def _capture_step_screenshot(session, seq):
+    """Capture the desktop for one completed computer action and
+    cache the bytes under the result event's seq. Returns the event
+    marker, or None when no capture happened (no desktop, session
+    resting/over, SDK failure) — every failure is silent by design:
+    a missing screenshot must never disturb the session."""
+    desktop = session.get("_desktop")
+    if desktop is None or session.get("status") in ("paused", "ended", "error"):
+        return None
+    try:
+        raw = desktop.screenshot()
+    except Exception as exc:
+        print(f"[session] step screenshot failed: {exc}")
+        return None
+    prepared = _prepare_screenshot(raw)
+    if prepared is None:
+        return None
+    data, media_type, stored_w, stored_h, space_w, space_h = prepared
+    shots = session.setdefault("_screenshots", {})
+    shots[seq] = {"data": data, "media_type": media_type}
+    while len(shots) > SCREENSHOT_MAX_PER_SESSION:
+        shots.pop(next(iter(shots)), None)  # evict the oldest capture
+    return {
+        "state": "captured",
+        "width": stored_w,
+        "height": stored_h,
+        "space_width": space_w,
+        "space_height": space_h,
+    }
+
 # The runner program, written into the sandbox at session setup. It is kept
 # as a source string so server.py stays a single deployable file; the local
 # stub test extracts this constant and runs it against a fake `claude`.
@@ -1692,6 +1813,26 @@ def _ingest_runner_event(session, event):
     if not isinstance(event, dict) or not isinstance(event.get("kind"), str):
         return
     kind = event["kind"]
+    # Step screenshots (Build 4): a trigger tool call arms a capture
+    # for its result; the completed result event carries the marker
+    # and the bytes are cached under the seq this event is about to
+    # occupy. The capture runs BEFORE the append so a slow or failed
+    # screenshot can never lose the event itself — and it is wrapped
+    # so it can never raise into ingestion.
+    if kind == "tool" and _is_computer_action(event.get("name"), event.get("input")):
+        tool_id = event.get("id")
+        if isinstance(tool_id, str) and tool_id:
+            session.setdefault("_shot_pending", {})[tool_id] = True
+    elif kind == "tool_result":
+        pending = session.get("_shot_pending") or {}
+        tool_id = event.get("tool_use_id")
+        if isinstance(tool_id, str) and tool_id and pending.pop(tool_id, None):
+            try:
+                marker = _capture_step_screenshot(session, len(session["events"]))
+            except Exception:
+                marker = None
+            if marker:
+                event["screenshot"] = marker
     _session_append_event(session, event)
     if kind == "ready":
         if session["status"] == "starting":
@@ -2151,6 +2292,8 @@ async def _create_v3_session(provider, model, runtime=None):
         "_setup_task": None,
         "_loop": asyncio.get_running_loop(),
         "_slot_released": False,
+        "_screenshots": {},  # Build 4: event seq -> captured step image bytes
+        "_shot_pending": {},  # Build 4: tool_use_id -> capture armed for its result
     }
     try:
         desktop = await asyncio.to_thread(_create_desktop)
@@ -2476,6 +2619,26 @@ async def session_end(
         "totals": session["totals"],
         "active_seconds": _session_active_seconds(session),
     }
+
+
+@app.get("/api/session/{session_id}/screenshot/{seq}")
+async def session_screenshot(
+    session_id: str,
+    seq: int,
+    x_app_secret: str | None = Header(default=None),
+):
+    """One step screenshot's bytes (Build 4). The app fetches the
+    captures a poll's events announced, uploads them to its durable
+    file store, and persists a URL reference in the event record —
+    the bytes themselves never ride the event stream. A seq whose
+    capture was evicted (bounded cache) or never happened is a 404:
+    the step simply shows no screenshot."""
+    check_app_secret(x_app_secret)
+    session = _get_session_or_404(session_id)
+    shot = (session.get("_screenshots") or {}).get(seq)
+    if not shot:
+        raise HTTPException(status_code=404, detail="no screenshot for that step")
+    return Response(content=shot["data"], media_type=shot["media_type"])
 
 
 @app.get("/api/session/{session_id}")
