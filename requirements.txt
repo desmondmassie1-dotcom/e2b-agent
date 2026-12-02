@@ -5,3 +5,4 @@ e2b-code-interpreter
 e2b-desktop
 python-dotenv
 pydantic
+Pillow
