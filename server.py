@@ -2051,6 +2051,8 @@ def _compose_runtime_brief(payload):
         "     python3 archetype-bridge.py failRun --stdin <<'EOF'",
         "     {\"reason\": \"<why>\"}",
         "     EOF",
+        "   Before you call completeRun, mark each finished step complete by writing it again with",
+        "   writeStep, its step id, and status \"complete\".",
         "   Never claim work is done in Archetype unless the bridge confirms it, and never say the run is",
         "   verified — verification is the platform's job, not yours.",
         "   This run may carry a spending budget, which the platform enforces when you call completeRun:",
