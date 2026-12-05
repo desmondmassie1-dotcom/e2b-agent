@@ -156,6 +156,101 @@ class ChatRequest(BaseModel):
     model: str | None = None
 
 
+# ------------------------------------------------------------ session cost meter
+# Claude Code's stream-json total_cost_usd is priced on Claude
+# Code's own internal rate card, NOT on the rates of the model a
+# session was actually routed to. For a session running on a
+# cheap routed model (Muse Ember via OpenRouter) that figure
+# overstates the provider bill by ~100-300x (observed 2026-12-04:
+# the app meter read $9.1061 for a session OpenRouter billed at
+# roughly $0.03). The result event also carries per-model token
+# usage (modelUsage), so the meter recomputes the cost from the
+# routed models' real per-token rates whenever every model in
+# the usage is in the table below. Rates are USD per million
+# tokens, from the provider's published pricing (verified
+# against OpenRouter, 2026-12-04). Cache reads price at 10% of
+# the input rate and cache creation at 125% — the standard
+# ratios, and the ones the observed per-turn bills match.
+# A model outside the table falls back to Claude Code's figure:
+# an overstated number for a known model is worse than the
+# fallback only when we KNOW the right rates; otherwise the
+# fallback is the honest available figure, and the app labels
+# the meter an estimate either way.
+MODEL_RATES_USD_PER_MTOK = {
+    "muse-ember": {"input": 0.10, "output": 0.50},
+    "muse-spark": {"input": 1.25, "output": 4.25},
+    "muse-wonder": {"input": 4.00, "output": 20.00},
+}
+CACHE_READ_INPUT_FRACTION = 0.10
+CACHE_CREATION_INPUT_FRACTION = 1.25
+
+
+def _rates_for_model(model_id):
+    """The rate card for a model id, matched by family substring
+    (ids arrive as 'meta/muse-ember', 'muse-ember', or a dated
+    variant); None when the model is not in the table."""
+    if not isinstance(model_id, str):
+        return None
+    lowered = model_id.lower()
+    for family, rates in MODEL_RATES_USD_PER_MTOK.items():
+        if family in lowered:
+            return rates
+    return None
+
+
+def _usage_tokens(usage, *names):
+    for name in names:
+        value = usage.get(name)
+        if isinstance(value, (int, float)):
+            return float(value)
+    return 0.0
+
+
+def model_usage_cost_usd(model_usage):
+    """Cumulative USD cost of a Claude Code modelUsage map
+    (model id -> cumulative token usage) at the table's rates.
+    Returns None when the map is missing/empty or any model in
+    it has no rate card — a partial recompute would understate,
+    which is the one direction this meter must never err in."""
+    if not isinstance(model_usage, dict) or not model_usage:
+        return None
+    total = 0.0
+    for model_id, usage in model_usage.items():
+        if not isinstance(usage, dict):
+            return None
+        rates = _rates_for_model(model_id)
+        if rates is None:
+            return None
+        input_tokens = _usage_tokens(usage, "inputTokens", "input_tokens")
+        output_tokens = _usage_tokens(usage, "outputTokens", "output_tokens")
+        cache_read = _usage_tokens(usage, "cacheReadInputTokens", "cache_read_input_tokens")
+        cache_creation = _usage_tokens(usage, "cacheCreationInputTokens", "cache_creation_input_tokens")
+        total += (
+            input_tokens * rates["input"]
+            + output_tokens * rates["output"]
+            + cache_read * rates["input"] * CACHE_READ_INPUT_FRACTION
+            + cache_creation * rates["input"] * CACHE_CREATION_INPUT_FRACTION
+        ) / 1_000_000
+    return total
+
+
+def reported_cost(event):
+    """(cost_usd, basis) for a result / turn_done event: the
+    usage-recomputed cost ('model_rates') when computable, else
+    Claude Code's own total ('claude_code'), else (None, None)."""
+    if not isinstance(event, dict):
+        return None, None
+    usage_cost = model_usage_cost_usd(event.get("model_usage") or event.get("modelUsage"))
+    if usage_cost is not None:
+        return usage_cost, "model_rates"
+    raw = event.get("cost_usd")
+    if not isinstance(raw, (int, float)):
+        raw = event.get("total_cost_usd")
+    if isinstance(raw, (int, float)):
+        return float(raw), "claude_code"
+    return None, None
+
+
 def _accumulate_chat_usage(totals, usage):
     """Add one OpenRouter usage object to a chat response accumulator.
 
@@ -781,7 +876,9 @@ async def work_status(job_id: str, x_app_secret: str | None = Header(default=Non
         if job is None:
             raise HTTPException(status_code=404, detail="unknown job_id")
         result_event = job.get("_result_event") or {}
-        cost = result_event.get("total_cost_usd")
+        # Same repricing as the session meter (reported_cost):
+        # Claude Code's total is priced on its own rate card.
+        cost, cost_basis = reported_cost(result_event)
         end = job.get("finished_at") or time.time()
         return {
             "job_id": job["id"],
@@ -794,7 +891,8 @@ async def work_status(job_id: str, x_app_secret: str | None = Header(default=Non
             "log_tail": job["log"][-LOG_TAIL_CHARS:],
             "result": job["result"],
             "error": job["error"],
-            "cost_usd": float(cost) if isinstance(cost, (int, float)) else None,
+            "cost_usd": cost,
+            "cost_basis": cost_basis,
             "active_seconds": max(0.0, end - job["created_at"]),
         }
 
@@ -1921,6 +2019,13 @@ def handle_event(proc, event):
         emit({
             "kind": "turn_done",
             "cost_usd": event.get("total_cost_usd"),
+            # The per-model usage rides along so the server can
+            # reprice the session at the routed models' real rates
+            # (see reported_cost in the server): total_cost_usd is
+            # priced on Claude Code's own rate card and overstates
+            # cheap routed models by orders of magnitude.
+            "usage": event.get("usage"),
+            "model_usage": event.get("modelUsage"),
             "duration_ms": event.get("duration_ms"),
             "is_error": bool(event.get("is_error")),
             "subtype": event.get("subtype"),
@@ -2338,6 +2443,17 @@ def _ingest_runner_event(session, event):
             artifact_markers = []
         if artifact_markers:
             event["artifacts"] = artifact_markers
+        # Reprice the STORED event, not just the totals: the app
+        # derives per-turn cost stamps from the event stream's
+        # cost_usd, so a totals-only fix would leave every turn
+        # stamp overstated. Claude Code's raw figure is kept on
+        # the event under its own name for audit.
+        _repriced, _basis = reported_cost(event)
+        if _repriced is not None and _basis == "model_rates":
+            if isinstance(event.get("cost_usd"), (int, float)):
+                event["claude_code_cost_usd"] = event["cost_usd"]
+            event["cost_usd"] = _repriced
+            event["cost_basis"] = _basis
     _session_append_event(session, event)
     if kind == "ready":
         if session["status"] == "starting":
@@ -2361,13 +2477,20 @@ def _ingest_runner_event(session, event):
             session["status"] = "waiting"
         _schedule_session_pause(session)
     elif kind == "turn_done":
-        # total_cost_usd in stream-json is cumulative for the Claude
-        # session, so the latest value wins rather than a sum.
+        # Both cost figures in stream-json are cumulative for the
+        # Claude session, so the latest value wins rather than a
+        # sum. The reported figure is repriced from the per-model
+        # usage at the routed models' real rates when computable
+        # (reported_cost): Claude Code's own total prices every
+        # model on its premium rate card and overstates cheap
+        # routed models ~100-300x. cost_basis records which figure
+        # the meter shows.
         session["totals"]["turns"] += 1
-        cost = event.get("cost_usd")
-        if isinstance(cost, (int, float)):
-            session["totals"]["cost_usd"] = float(cost)
+        cost, basis = reported_cost(event)
+        if cost is not None:
+            session["totals"]["cost_usd"] = cost
             session["totals"]["cost_reported"] = True
+            session["totals"]["cost_basis"] = basis
         session["pending_question"] = None
         if session["status"] != "ended":
             session["status"] = "waiting"
@@ -2807,7 +2930,7 @@ async def _create_v3_session(provider, model, runtime=None):
         "stream_url": None,
         "events": [],
         "pending_question": None,
-        "totals": {"turns": 0, "cost_usd": 0.0, "cost_reported": False},
+        "totals": {"turns": 0, "cost_usd": 0.0, "cost_reported": False, "cost_basis": None},
         "error": None,
         "created_at": time.time(),
         "last_activity_at": time.time(),
