@@ -65,7 +65,7 @@ import uuid
 
 import httpx
 from fastapi import FastAPI, Header, HTTPException, Request
-from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel
 
 # ---------------------------------------------------------------- cost knobs
@@ -1310,9 +1310,9 @@ def _capture_step_screenshot(session, seq):
 # the referenced rules and answers 404 when there is nothing
 # harvestable at the path.
 #   {state: "harvested", key, name, path, size_bytes, mime_type}
-#     — the bytes are cached server-side under `key`; the app
-#       fetches them (GET /api/session/{id}/artifact/{key}),
-#       uploads them to its durable file store, registers an
+#     — the file is cached server-side under `key`; the app
+#       fetches it (GET /api/session/{id}/artifact/{key}),
+#       uploads it to its durable file store, registers an
 #       AgentArtifact record, and rewrites the marker in the
 #       persisted event into the durable reference.
 #   {state: "failed", name, path, failure_reason}
@@ -1332,7 +1332,28 @@ def _capture_step_screenshot(session, seq):
 # the app uploads the bytes immediately after fetching, so the slot
 # frees for later files and a long session's cache stays bounded by
 # what is awaiting pickup, not by everything it ever wrote.
-ARTIFACT_MAX_FILE_BYTES = 10 * 1024 * 1024  # per-file harvest cap
+#
+# Size (the 10 MB ceiling removed 2026-12-04): the original harvest
+# read every file whole into the cache, so one constant capped both
+# memory and file size — and real pull outputs (a 138 MB RAW export,
+# full-county CSVs in the tens of MB) blew through it. The cache now
+# holds two entry shapes. A file up to ARTIFACT_INLINE_MAX_BYTES is
+# cached as bytes, exactly as before. A larger file is cached as a
+# REFERENCE — path + size, no bytes read at harvest time — and the
+# app picks it up in bounded ranges (GET .../artifact/{key}?offset=
+# &length=): each range is read out of the sandbox through the files
+# API's stream format, one bounded window at a time, so neither side
+# ever holds the whole file. A ranged pickup drops the entry when
+# its final range is served; a plain GET on a reference streams the
+# whole file and drops it at the end. The one ceiling left is
+# ARTIFACT_MAX_FILE_BYTES, the absolute per-file limit: it bounds a
+# single artifact to what the app's chunked Supabase pipeline (TUS
+# resumable upload) and the bucket can sanely hold as one object —
+# pull files sit far below it, and a file over it fails with the
+# cap named rather than dying silently mid-transfer.
+ARTIFACT_INLINE_MAX_BYTES = 10 * 1024 * 1024  # cached as bytes; above this, a reference
+ARTIFACT_MAX_FILE_BYTES = 500 * 1024 * 1024  # absolute per-file harvest ceiling
+ARTIFACT_RANGE_MAX_BYTES = 8 * 1024 * 1024  # one ranged pickup's payload cap
 ARTIFACT_MAX_PER_SESSION = 25  # cached files awaiting pickup, per session
 
 
@@ -1354,21 +1375,35 @@ def _resolve_harvest_path(raw_path):
 
 
 def _sandbox_file_size(desktop, path):
-    """The sandbox files API's size for one path, when it can say:
-    an int byte count, or None when the API cannot report one (the
-    caller then reads and measures instead). Never raises."""
+    """The size of one sandbox file, when it can be known without
+    reading it: an int byte count, or None when neither the files
+    API's get_info nor a stat in the sandbox can report one (the
+    caller then reads and measures instead). Never raises. The
+    stat fallback matters for the large-file path: a reference
+    harvest must know the size WITHOUT reading the file, or the
+    whole point — never holding it in memory — is lost."""
     files = getattr(desktop, "files", None)
     get_info = getattr(files, "get_info", None) if files is not None else None
-    if get_info is None:
-        return None
-    try:
-        info = get_info(path)
-    except Exception:
-        return None
-    size = getattr(info, "size", None)
-    if size is None and isinstance(info, dict):
-        size = info.get("size")
-    return int(size) if isinstance(size, (int, float)) and size >= 0 else None
+    if get_info is not None:
+        try:
+            info = get_info(path)
+        except Exception:
+            info = None
+        size = getattr(info, "size", None)
+        if size is None and isinstance(info, dict):
+            size = info.get("size")
+        if isinstance(size, (int, float)) and size >= 0:
+            return int(size)
+    if getattr(desktop, "commands", None) is not None:
+        code, stdout, _ = _run_check(
+            desktop, f"stat -c %s -- {shlex.quote(path)}", timeout=15
+        )
+        if code == 0:
+            try:
+                return int((stdout or "").strip())
+            except ValueError:
+                return None
+    return None
 
 
 def _read_sandbox_file(desktop, path):
@@ -1388,6 +1423,104 @@ def _read_sandbox_file(desktop, path):
     if isinstance(data, (bytes, bytearray)):
         return bytes(data)
     raise RuntimeError("the sandbox returned an unreadable file")
+
+
+def _open_sandbox_stream(desktop, path):
+    """Open the files API's streaming read for one path. Returns
+    whatever files.read(path, format="stream") returns — an
+    iterator of byte chunks on the real SDK — or None when this
+    SDK has no stream format (the caller degrades to a whole read,
+    sliced). Raises only when the stream open itself fails the way
+    a read would (a missing file), which the caller treats as a
+    read failure."""
+    files = getattr(desktop, "files", None)
+    if files is None:
+        raise RuntimeError("the sandbox has no files API")
+    try:
+        return files.read(path, format="stream")
+    except TypeError:
+        return None
+
+
+def _close_stream(stream):
+    close = getattr(stream, "close", None)
+    if callable(close):
+        try:
+            close()
+        except Exception:
+            pass
+
+
+def _read_sandbox_range(desktop, path, offset, length):
+    """Up to `length` bytes of one sandbox file starting at
+    `offset`, without ever holding the whole file: the stream is
+    walked chunk by chunk, everything before the window is dropped
+    as it passes, and only the window is kept. A stream-shaped
+    result that is not an iterator (a text/bytes answer from a
+    simpler files API, e.g. the test fakes) is sliced directly, as
+    is the no-stream-format fallback — the window contract is the
+    same, only the memory profile differs."""
+    if length <= 0:
+        return b""
+    stream = _open_sandbox_stream(desktop, path)
+    if stream is None:
+        return _read_sandbox_file(desktop, path)[offset : offset + length]
+    if isinstance(stream, (bytes, bytearray)):
+        return bytes(stream)[offset : offset + length]
+    if isinstance(stream, str):
+        return stream.encode("utf-8")[offset : offset + length]
+    out = bytearray()
+    position = 0
+    try:
+        for chunk in stream:
+            if isinstance(chunk, str):
+                chunk = chunk.encode("utf-8")
+            if not chunk:
+                continue
+            chunk_end = position + len(chunk)
+            if chunk_end > offset:
+                start = max(0, offset - position)
+                out += chunk[start : start + (length - len(out))]
+                if len(out) >= length:
+                    break
+            position = chunk_end
+    finally:
+        _close_stream(stream)
+    return bytes(out)
+
+
+def _iter_sandbox_file(desktop, path):
+    """Yield one sandbox file's bytes in bounded pieces, for a
+    plain-GET pickup of a reference entry: the stream is relayed
+    chunk by chunk (re-sliced to at most ARTIFACT_RANGE_MAX_BYTES
+    a piece), never buffered whole. The no-stream fallback walks
+    ranged reads instead, which slice in memory on old SDKs only."""
+    stream = None
+    try:
+        stream = _open_sandbox_stream(desktop, path)
+    except Exception:
+        stream = None
+    if stream is not None and not isinstance(stream, (bytes, bytearray, str)):
+        try:
+            for chunk in stream:
+                if isinstance(chunk, str):
+                    chunk = chunk.encode("utf-8")
+                if not chunk:
+                    continue
+                for start in range(0, len(chunk), ARTIFACT_RANGE_MAX_BYTES):
+                    yield chunk[start : start + ARTIFACT_RANGE_MAX_BYTES]
+        finally:
+            _close_stream(stream)
+        return
+    offset = 0
+    while True:
+        piece = _read_sandbox_range(desktop, path, offset, ARTIFACT_RANGE_MAX_BYTES)
+        if not piece:
+            return
+        yield piece
+        offset += len(piece)
+        if len(piece) < ARTIFACT_RANGE_MAX_BYTES:
+            return
 
 
 _WORK_PATH_REF_RE = re.compile(re.escape(WORK_DIR) + r"/[^\s\"'<>\)\]\}|]+")
@@ -1421,9 +1554,9 @@ def _harvest_one(session, raw_path, produced):
     comment): a produced file's every failure is a recorded
     "failed" marker; a referenced file's failure is recorded only
     when the file provably exists (its reported size is over the
-    cap, or its bytes were read and the cache had no room) — a
-    mention that resolves to nothing readable is skipped with a
-    log line instead."""
+    cap, or the cache had no room for it) — a mention that
+    resolves to nothing readable is skipped with a log line
+    instead."""
     desktop = session.get("_desktop")
     cache = session.setdefault("_artifacts", {})
     resolved = _resolve_harvest_path(raw_path)
@@ -1443,23 +1576,54 @@ def _harvest_one(session, raw_path, produced):
         return skip("the file is outside the session's working directory")
     if desktop is None:
         return skip("the session's computer is unavailable")
+    if len(cache) >= ARTIFACT_MAX_PER_SESSION:
+        return failed(
+            f"this session already has {ARTIFACT_MAX_PER_SESSION} files awaiting pickup"
+        )
+    mime_type = mimetypes.guess_type(name)[0] or "application/octet-stream"
     size = _sandbox_file_size(desktop, resolved)
     if size is not None and size > ARTIFACT_MAX_FILE_BYTES:
-        return failed("the file is larger than the 10 MB harvest limit")
+        return failed("the file is larger than the 500 MB harvest limit")
+
+    def cache_reference(file_size):
+        """A large file's cache entry: the sandbox path and its
+        size, no bytes — pickup streams it out in ranges (see the
+        section comment). The marker is the same shape either way;
+        the app routes by size_bytes."""
+        key = session.get("_artifact_counter", 0)
+        session["_artifact_counter"] = key + 1
+        cache[key] = {
+            "path": resolved,
+            "size": file_size,
+            "media_type": mime_type,
+            "name": name,
+        }
+        return {
+            "state": "harvested",
+            "key": key,
+            "name": name,
+            "path": raw_path,
+            "size_bytes": file_size,
+            "mime_type": mime_type,
+        }
+
+    if size is not None and size > ARTIFACT_INLINE_MAX_BYTES:
+        return cache_reference(size)
     try:
         data = _read_sandbox_file(desktop, resolved)
     except Exception as exc:
         print(f"[session] artifact harvest failed for {resolved}: {exc}")
         return skip("the file could not be read from the sandbox")
     if len(data) > ARTIFACT_MAX_FILE_BYTES:
-        return failed("the file is larger than the 10 MB harvest limit")
-    if len(cache) >= ARTIFACT_MAX_PER_SESSION:
-        return failed(
-            f"this session already has {ARTIFACT_MAX_PER_SESSION} files awaiting pickup"
-        )
+        return failed("the file is larger than the 500 MB harvest limit")
+    if len(data) > ARTIFACT_INLINE_MAX_BYTES:
+        # The size could not be known up front and the read
+        # measured past the inline bound: the bytes are dropped and
+        # the entry is a reference all the same — pickup streams
+        # from the path, never from this buffer.
+        return cache_reference(len(data))
     key = session.get("_artifact_counter", 0)
     session["_artifact_counter"] = key + 1
-    mime_type = mimetypes.guess_type(name)[0] or "application/octet-stream"
     cache[key] = {"data": data, "media_type": mime_type, "name": name}
     return {
         "state": "harvested",
@@ -2663,7 +2827,7 @@ async def _create_v3_session(provider, model, runtime=None):
         "_slot_released": False,
         "_screenshots": {},  # Build 4: event seq -> captured step image bytes
         "_shot_pending": {},  # Build 4: tool_use_id -> capture armed for its result
-        "_artifacts": {},  # Build A: artifact key -> harvested file bytes awaiting pickup
+        "_artifacts": {},  # Build A: artifact key -> harvested file awaiting pickup (bytes, or a path reference for a large file)
         "_turn_writes": [],  # Build A: file-producing tool paths seen in the current turn
         "_turn_refs": [],  # Build A: workdir paths the current turn's prose / tool inputs point at
         "_work_sweep_since": time.time(),  # Build A: workdir sweep watermark (see the block comment)
@@ -3012,6 +3176,8 @@ async def session_screenshot(
 async def session_artifact(
     session_id: str,
     key: int,
+    offset: int = -1,
+    length: int = -1,
     x_app_secret: str | None = Header(default=None),
 ):
     """One harvested session file's bytes (Artifacts Build A). The
@@ -3022,13 +3188,70 @@ async def session_artifact(
     after the fetch, so the bounded cache slot frees for later
     files. An unknown or already-served key is a 404, which the
     app records as a failed artifact rather than losing the file
-    silently."""
+    silently.
+
+    A large file's entry is a reference (path + size, no bytes —
+    see the harvest section comment), and its pickup is ranged:
+    ?offset=&length= serves one bounded window, read out of the
+    sandbox at request time, and the entry drops when the window
+    that reaches end-of-file is served. A plain GET on a reference
+    streams the whole file and drops the entry as it completes.
+    Ranged answers carry X-Artifact-Size / X-Artifact-Offset so a
+    pickup can verify its place without trusting its own math."""
     check_app_secret(x_app_secret)
     session = _get_session_or_404(session_id)
-    entry = (session.get("_artifacts") or {}).pop(key, None)
+    cache = session.get("_artifacts") or {}
+    entry = cache.get(key)
     if not entry:
         raise HTTPException(status_code=404, detail="no artifact under that key")
-    return Response(content=entry["data"], media_type=entry["media_type"])
+    ranged = offset >= 0 or length >= 0
+    if "data" in entry:
+        data = entry["data"]
+        if not ranged:
+            cache.pop(key, None)
+            return Response(content=data, media_type=entry["media_type"])
+        start = max(0, offset)
+        want = length if length > 0 else ARTIFACT_RANGE_MAX_BYTES
+        piece = data[start : start + min(want, ARTIFACT_RANGE_MAX_BYTES)]
+        if start + len(piece) >= len(data):
+            cache.pop(key, None)
+        return Response(
+            content=piece,
+            media_type=entry["media_type"],
+            headers={
+                "X-Artifact-Size": str(len(data)),
+                "X-Artifact-Offset": str(start),
+            },
+        )
+    size = entry["size"]
+    if not ranged:
+        cache.pop(key, None)
+        return StreamingResponse(
+            _iter_sandbox_file(session.get("_desktop"), entry["path"]),
+            media_type=entry["media_type"],
+            headers={"X-Artifact-Size": str(size)},
+        )
+    start = max(0, offset)
+    if start >= size:
+        raise HTTPException(status_code=416, detail="artifact range beyond end of file")
+    want = length if length > 0 else ARTIFACT_RANGE_MAX_BYTES
+    want = min(want, ARTIFACT_RANGE_MAX_BYTES, size - start)
+    desktop = session.get("_desktop")
+    if desktop is None:
+        raise HTTPException(status_code=404, detail="the session's computer is unavailable")
+    try:
+        piece = _read_sandbox_range(desktop, entry["path"], start, want)
+    except Exception as exc:
+        raise HTTPException(
+            status_code=404, detail="the harvested file could not be read"
+        ) from exc
+    if start + len(piece) >= size:
+        cache.pop(key, None)
+    return Response(
+        content=piece,
+        media_type=entry["media_type"],
+        headers={"X-Artifact-Size": str(size), "X-Artifact-Offset": str(start)},
+    )
 
 
 @app.post("/api/session/{session_id}/harvest")
