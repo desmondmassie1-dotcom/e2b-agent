@@ -1144,6 +1144,8 @@ MAX_CONCURRENT_SESSIONS = 3  # live (not-yet-ended) sessions
 MAX_SESSIONS = 50  # in-memory session store cap; ended/error evicted first
 SESSION_PAUSE_GRACE_SECONDS = 60  # idle-after-waiting before the sandbox pauses
 SESSION_IDLE_KILL_SECONDS = 2 * 3600  # paused this long -> conversation ends
+SESSION_IDLE_REAP_SECONDS = 15 * 60  # no user/agent activity this long -> the reaper ends the session
+SESSION_REAP_INTERVAL_SECONDS = 60  # idle reaper scan cadence
 SESSION_SYNC_INTERVAL = 1.5  # seconds between events.jsonl polls
 
 # --- Step screenshots (Universal Agent Harness, Build 4) ---------------------
@@ -1977,6 +1979,9 @@ def _ingest_runner_event(session, event):
     if not isinstance(event, dict) or not isinstance(event.get("kind"), str):
         return
     kind = event["kind"]
+    # Any runner event is agent activity: a long turn that keeps
+    # producing events is not idle, however long it runs.
+    session["last_activity_at"] = time.time()
     # Step screenshots (Build 4): a trigger tool call arms a capture
     # for its result; the completed result event carries the marker
     # and the bytes are cached under the seq this event is about to
@@ -2054,6 +2059,12 @@ def _ingest_runner_event(session, event):
             _freeze_session_active_time(session)
             session["status"] = "error"
             session["error"] = str(event.get("error") or "Claude Code failed")
+            # An errored session can never take another message (the
+            # message route 409s it), so it is over: stop its sandbox
+            # and give its slot back now instead of leaking both
+            # until a restart.
+            _kill_session_sandbox(session)
+            _release_session_slot(session)
         _cancel_session_timer(session, "_pause_timer")
 
 
@@ -2152,6 +2163,27 @@ def _expire_session(session):
     session["status"] = "ended"
     _kill_session_sandbox(session)
     _release_session_slot(session)
+
+
+def _terminate_session(session):
+    """End a session now: cancel its timers, stop its sync loop, kill
+    its sandbox and release its concurrency slot. Synchronous and
+    idempotent — the /end route runs it in a thread and the idle
+    reaper runs it in its own thread. Returns True when this call is
+    the one that ended the session."""
+    if session["status"] == "ended":
+        return False
+    _cancel_session_timer(session, "_pause_timer")
+    _cancel_session_timer(session, "_kill_timer")
+    _freeze_session_active_time(session)
+    session["status"] = "ended"
+    sync_task = session.get("_sync_task")
+    loop = session.get("_loop")
+    if sync_task is not None and loop is not None:
+        loop.call_soon_threadsafe(sync_task.cancel)
+    _kill_session_sandbox(session)
+    _release_session_slot(session)
+    return True
 
 
 async def _resume_session(session):
@@ -2390,6 +2422,7 @@ async def _setup_session(session):
             _freeze_session_active_time(session)
             session["status"] = "error"
             session["error"] = f"session setup failed: {exc}"
+        _kill_session_sandbox(session)
         _release_session_slot(session)
 
 
@@ -2785,15 +2818,7 @@ async def session_end(
             "totals": session["totals"],
             "active_seconds": _session_active_seconds(session),
         }
-    _cancel_session_timer(session, "_pause_timer")
-    _cancel_session_timer(session, "_kill_timer")
-    _freeze_session_active_time(session)
-    session["status"] = "ended"
-    sync_task = session.get("_sync_task")
-    if sync_task is not None:
-        sync_task.cancel()
-    await asyncio.to_thread(_kill_session_sandbox, session)
-    _release_session_slot(session)
+    await asyncio.to_thread(_terminate_session, session)
     return {
         "ok": True,
         "session_id": session["id"],
@@ -2877,6 +2902,60 @@ async def session_status(
         "active_seconds": _session_active_seconds(session),
         "error": session["error"],
     }
+
+
+# --- Session idle reaper ------------------------------------------------------
+# The pause path only engages once a conversation reaches "waiting",
+# and its kill timer runs for hours; a session whose runner hangs
+# mid-turn — or whose chat was deleted app-side without an /end —
+# would otherwise hold its concurrency slot (and, until the sandbox's
+# own timeout, burn computer time) until the server restarts. The
+# reaper is the backstop: any live session with no user or agent
+# activity for SESSION_IDLE_REAP_SECONDS is ended outright, sandbox
+# stopped, slot released, one log line per reaped session.
+
+
+def _reap_idle_sessions_once(now=None):
+    """End every live session idle for SESSION_IDLE_REAP_SECONDS.
+    Returns the number of sessions reaped."""
+    now = time.time() if now is None else now
+    with _sessions_lock:
+        candidates = list(agent_sessions.values())
+    reaped = 0
+    for session in candidates:
+        if session["status"] in ("ended", "error"):
+            continue
+        last_activity = session.get("last_activity_at", session.get("created_at"))
+        if last_activity is None:
+            continue
+        idle = now - last_activity
+        if idle < SESSION_IDLE_REAP_SECONDS:
+            continue
+        was = session["status"]
+        if _terminate_session(session):
+            reaped += 1
+            print(
+                f"[sessions] reaped idle session {session['id']} "
+                f"(idle {idle:.0f}s, was {was}); sandbox stopped, slot released",
+                flush=True,
+            )
+    return reaped
+
+
+def _session_reaper_loop():
+    time.sleep(SESSION_REAP_INTERVAL_SECONDS)
+    while True:
+        try:
+            _reap_idle_sessions_once()
+        except Exception as exc:  # a reap failure must never kill the loop
+            print(f"[sessions] idle reaper failed: {exc}", flush=True)
+        time.sleep(SESSION_REAP_INTERVAL_SECONDS)
+
+
+_session_reaper_thread = threading.Thread(
+    target=_session_reaper_loop, daemon=True, name="session-idle-reaper"
+)
+_session_reaper_thread.start()
 
 
 # --- Archetype scheduler loop -------------------------------------------------
