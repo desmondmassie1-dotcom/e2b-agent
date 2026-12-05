@@ -57,6 +57,7 @@ import json
 import mimetypes
 import os
 import posixpath
+import re
 import shlex
 import threading
 import time
@@ -1269,9 +1270,45 @@ def _capture_step_screenshot(session, seq):
 # Files an agent creates in its sandbox used to die with the sandbox:
 # the thread could show a Write's recorded content, but no durable,
 # org-level artifact existed. Now, when a turn ends, the files that
-# turn's Write calls produced are harvested out of the sandbox into
-# a bounded per-session cache, and the turn_done event carries one
-# marker per file:
+# turn produced are harvested out of the sandbox into a bounded
+# per-session cache, and the turn_done event carries one marker
+# per file:
+#
+# Discovery (broadened after the 2026-12-04 capture gap, when a
+# 500 KB file an agent built with a Python script and linked in its
+# reply was never registered and died with the sandbox): a turn's
+# harvest candidates come from every shape that can produce or
+# point at a file —
+#   produced:  Write / Edit / MultiEdit / NotebookEdit tool calls
+#     (their file_path joins the turn's write list at ingest);
+#   referenced: absolute workdir paths the turn's prose or any
+#     tool's input text points at (a markdown link in the reply, a
+#     path inside a Bash command) join the turn's reference list;
+#   swept:     at turn end, a find over the workdir (the session
+#     directory and the server's own job log excluded) lists every
+#     file modified since the previous turn's sweep. This is the
+#     net under both classes above: a file a script created under
+#     a name computed at runtime — never written by a file tool,
+#     never spelled out in any text the server sees — is still
+#     captured, because capture must not depend on the agent
+#     surfacing the file at all. (The 2026-12-04 Florida pull made
+#     the point from the other side: that session's harness exposed
+#     no file-presentation surface whatsoever, and its outputs
+#     existed only as script side effects.) A per-session
+#     path->mtime map keeps a swept file from being announced
+#     twice; a file modified again in a later turn is announced
+#     again, exactly as a re-Write would be.
+# A produced file that cannot be harvested records a "failed"
+# marker — the loss is real and the thread must say so. A merely
+# referenced path is weaker evidence: when it cannot even be read
+# it is skipped silently (a mention is not a promise), but when it
+# provably exists and still cannot be harvested (over the size
+# cap, the cache full) it records the same failed marker, because
+# a file the agent pointed its user at is a file whose loss the
+# user should hear about. The app can also ask for one file by
+# path at any time (POST /api/session/{id}/harvest), which runs
+# the referenced rules and answers 404 when there is nothing
+# harvestable at the path.
 #   {state: "harvested", key, name, path, size_bytes, mime_type}
 #     — the bytes are cached server-side under `key`; the app
 #       fetches them (GET /api/session/{id}/artifact/{key}),
@@ -1353,73 +1390,173 @@ def _read_sandbox_file(desktop, path):
     raise RuntimeError("the sandbox returned an unreadable file")
 
 
-def _harvest_turn_artifacts(session):
-    """Harvest the files the ending turn's Write calls produced
-    into the session's artifact cache and return the marker list
-    for the turn_done event (see the block comment). One marker per
-    distinct resolved path — a file written twice in a turn is
-    harvested once, at its final content. Nothing here may raise
-    or materially slow the turn: reads are size-capped, and every
-    failure becomes a recorded "failed" marker."""
-    writes = session.get("_turn_writes") or []
-    session["_turn_writes"] = []
-    if not writes:
+_WORK_PATH_REF_RE = re.compile(re.escape(WORK_DIR) + r"/[^\s\"'<>\)\]\}|]+")
+_WORK_PATH_REF_TRAILING = ".,;:!?"
+
+
+def _referenced_work_paths(text):
+    """The absolute workdir paths a blob of text points at — a
+    markdown link target in the agent's reply, a path inside a Bash
+    command — in order of appearance, deduped. Only the path shape
+    is extracted here; confinement and existence are the harvest's
+    business, so a hypothetical or stale mention costs one probe,
+    never a bogus artifact."""
+    if not isinstance(text, str) or WORK_DIR not in text:
         return []
+    found = []
+    seen = set()
+    for match in _WORK_PATH_REF_RE.finditer(text):
+        path = match.group(0).rstrip(_WORK_PATH_REF_TRAILING)
+        if not path or path in seen:
+            continue
+        seen.add(path)
+        found.append(path)
+    return found
+
+
+def _harvest_one(session, raw_path, produced):
+    """Harvest one candidate file into the session's artifact cache
+    and return its marker, or None when there is nothing to record.
+    `produced` separates the two evidence classes (see the block
+    comment): a produced file's every failure is a recorded
+    "failed" marker; a referenced file's failure is recorded only
+    when the file provably exists (its reported size is over the
+    cap, or its bytes were read and the cache had no room) — a
+    mention that resolves to nothing readable is skipped with a
+    log line instead."""
     desktop = session.get("_desktop")
     cache = session.setdefault("_artifacts", {})
-    markers = []
-    seen = set()
-    for raw_path in writes:
-        resolved = _resolve_harvest_path(raw_path)
-        display = resolved if resolved is not None else (raw_path or "").strip()
-        name = posixpath.basename(display) or "file"
+    resolved = _resolve_harvest_path(raw_path)
+    display = resolved if resolved is not None else (raw_path or "").strip()
+    name = posixpath.basename(display) or "file"
 
-        def failed(reason):
-            markers.append(
-                {"state": "failed", "name": name, "path": raw_path, "failure_reason": reason}
-            )
+    def failed(reason):
+        return {"state": "failed", "name": name, "path": raw_path, "failure_reason": reason}
 
-        if resolved is None:
-            failed("the file is outside the session's working directory")
-            continue
-        if resolved in seen:
-            continue
-        seen.add(resolved)
-        if desktop is None:
-            failed("the session's computer is unavailable")
-            continue
-        if len(cache) >= ARTIFACT_MAX_PER_SESSION:
-            failed(
-                f"this session already has {ARTIFACT_MAX_PER_SESSION} files awaiting pickup"
-            )
-            continue
-        size = _sandbox_file_size(desktop, resolved)
-        if size is not None and size > ARTIFACT_MAX_FILE_BYTES:
-            failed("the file is larger than the 10 MB harvest limit")
+    def skip(reason):
+        if produced:
+            return failed(reason)
+        print(f"[session] referenced file not harvested ({display}): {reason}")
+        return None
+
+    if resolved is None:
+        return skip("the file is outside the session's working directory")
+    if desktop is None:
+        return skip("the session's computer is unavailable")
+    size = _sandbox_file_size(desktop, resolved)
+    if size is not None and size > ARTIFACT_MAX_FILE_BYTES:
+        return failed("the file is larger than the 10 MB harvest limit")
+    try:
+        data = _read_sandbox_file(desktop, resolved)
+    except Exception as exc:
+        print(f"[session] artifact harvest failed for {resolved}: {exc}")
+        return skip("the file could not be read from the sandbox")
+    if len(data) > ARTIFACT_MAX_FILE_BYTES:
+        return failed("the file is larger than the 10 MB harvest limit")
+    if len(cache) >= ARTIFACT_MAX_PER_SESSION:
+        return failed(
+            f"this session already has {ARTIFACT_MAX_PER_SESSION} files awaiting pickup"
+        )
+    key = session.get("_artifact_counter", 0)
+    session["_artifact_counter"] = key + 1
+    mime_type = mimetypes.guess_type(name)[0] or "application/octet-stream"
+    cache[key] = {"data": data, "media_type": mime_type, "name": name}
+    return {
+        "state": "harvested",
+        "key": key,
+        "name": name,
+        "path": raw_path,
+        "size_bytes": len(data),
+        "mime_type": mime_type,
+    }
+
+
+_SWEEP_MAX_FILES = 100  # swept candidates per turn; the cache cap still bounds pickup
+
+
+def _sweep_turn_files(session):
+    """The workdir sweep (see the block comment): every file under
+    WORK_DIR — the harness's session directory and the server's own
+    job log excluded — modified since the previous turn's sweep,
+    as produced-class candidates. A path is announced once per
+    distinct mtime: the session's seen-map records what was already
+    announced, so the small clock-overlap in the find threshold
+    cannot double-announce an untouched file, while a genuine
+    re-modification announces again. Best effort in the harvest's
+    own discipline: no desktop, a failed find, or unparseable
+    output all answer [], and the watermark still advances so one
+    bad sweep cannot wedge the turns behind it."""
+    desktop = session.get("_desktop")
+    if desktop is None:
+        return []
+    since = session.get("_work_sweep_since")
+    if since is None:
+        session["_work_sweep_since"] = time.time()
+        session.setdefault("_work_sweep_seen", {})
+        return []
+    seen = session.setdefault("_work_sweep_seen", {})
+    threshold = max(0.0, float(since) - 5.0)
+    command = (
+        f"find {WORK_DIR} -type f "
+        f"-not -path '{SESSION_DIR}/*' "
+        f"! -path '{WORK_LOG_PATH}' "
+        f"-newermt '@{threshold:.3f}' "
+        "-printf '%T@ %p\\n'"
+    )
+    code, stdout, _ = _run_check(desktop, command, timeout=30)
+    session["_work_sweep_since"] = time.time()
+    if code != 0 or not stdout:
+        return []
+    found = []
+    for line in stdout.splitlines():
+        mtime_text, sep, path = line.partition(" ")
+        if not sep:
             continue
         try:
-            data = _read_sandbox_file(desktop, resolved)
-        except Exception as exc:
-            print(f"[session] artifact harvest failed for {resolved}: {exc}")
-            failed("the file could not be read from the sandbox")
+            mtime = float(mtime_text)
+        except ValueError:
             continue
-        if len(data) > ARTIFACT_MAX_FILE_BYTES:
-            failed("the file is larger than the 10 MB harvest limit")
+        path = path.strip()
+        if not path or seen.get(path, -1.0) >= mtime:
             continue
-        key = session.get("_artifact_counter", 0)
-        session["_artifact_counter"] = key + 1
-        mime_type = mimetypes.guess_type(name)[0] or "application/octet-stream"
-        cache[key] = {"data": data, "media_type": mime_type, "name": name}
-        markers.append(
-            {
-                "state": "harvested",
-                "key": key,
-                "name": name,
-                "path": raw_path,
-                "size_bytes": len(data),
-                "mime_type": mime_type,
-            }
-        )
+        seen[path] = mtime
+        found.append(path)
+        if len(found) >= _SWEEP_MAX_FILES:
+            break
+    return found
+
+
+def _harvest_turn_artifacts(session):
+    """Harvest the ending turn's candidate files — produced first,
+    then referenced, then swept (see the block comment) — into the
+    session's artifact cache and return the marker list for the
+    turn_done event. One marker per distinct resolved path across
+    all classes: a file written and then linked in the same turn is
+    harvested once, at its final content. Nothing here may raise
+    or materially slow the turn: reads are size-capped, and every
+    produced failure becomes a recorded "failed" marker."""
+    writes = session.get("_turn_writes") or []
+    session["_turn_writes"] = []
+    refs = session.get("_turn_refs") or []
+    session["_turn_refs"] = []
+    swept = _sweep_turn_files(session)
+    if not writes and not refs and not swept:
+        return []
+    markers = []
+    seen = set()
+    for raw_path, produced in (
+        [(path, True) for path in writes]
+        + [(path, False) for path in refs]
+        + [(path, True) for path in swept]
+    ):
+        resolved = _resolve_harvest_path(raw_path)
+        dedupe = resolved if resolved is not None else (raw_path or "").strip()
+        if dedupe in seen:
+            continue
+        seen.add(dedupe)
+        marker = _harvest_one(session, raw_path, produced)
+        if marker:
+            markers.append(marker)
     return markers
 
 # The runner program, written into the sandbox at session setup. It is kept
@@ -1923,6 +2060,10 @@ class SessionAnswerRequest(BaseModel):
     answer: str
 
 
+class SessionHarvestRequest(BaseModel):
+    path: str
+
+
 def _session_append_event(session, event):
     with session["_lock"]:
         session["events"].append(event)
@@ -2002,17 +2143,30 @@ def _ingest_runner_event(session, event):
                 marker = None
             if marker:
                 event["screenshot"] = marker
-    # Session artifacts (Build A): a Write call's path joins this
-    # turn's harvest list; at turn_done the written files are
-    # harvested into the artifact cache BEFORE the append, so the
-    # turn_done event itself carries the harvest markers — the same
+    # Session artifacts (Build A): a file-producing tool call's path
+    # joins this turn's write list, and every workdir path the
+    # turn's prose or a tool's input text points at joins its
+    # reference list; at turn_done the candidates are harvested
+    # into the artifact cache BEFORE the append, so the turn_done
+    # event itself carries the harvest markers — the same
     # discipline as screenshots: the harvest can never lose the
     # event, and it is wrapped so it can never raise into ingestion.
-    if kind == "tool" and event.get("name") == "Write":
+    if kind == "tool":
         tool_input = event.get("input")
-        file_path = tool_input.get("file_path") if isinstance(tool_input, dict) else None
-        if isinstance(file_path, str) and file_path:
-            session.setdefault("_turn_writes", []).append(file_path)
+        if isinstance(tool_input, dict):
+            if event.get("name") in ("Write", "Edit", "MultiEdit", "NotebookEdit"):
+                file_path = tool_input.get("file_path") or tool_input.get("notebook_path")
+                if isinstance(file_path, str) and file_path:
+                    session.setdefault("_turn_writes", []).append(file_path)
+            try:
+                input_text = json.dumps(tool_input)
+            except (TypeError, ValueError):
+                input_text = ""
+            for ref in _referenced_work_paths(input_text):
+                session.setdefault("_turn_refs", []).append(ref)
+    elif kind == "text":
+        for ref in _referenced_work_paths(event.get("text")):
+            session.setdefault("_turn_refs", []).append(ref)
     elif kind == "turn_done":
         try:
             artifact_markers = _harvest_turn_artifacts(session)
@@ -2510,7 +2664,10 @@ async def _create_v3_session(provider, model, runtime=None):
         "_screenshots": {},  # Build 4: event seq -> captured step image bytes
         "_shot_pending": {},  # Build 4: tool_use_id -> capture armed for its result
         "_artifacts": {},  # Build A: artifact key -> harvested file bytes awaiting pickup
-        "_turn_writes": [],  # Build A: Write paths seen in the current turn
+        "_turn_writes": [],  # Build A: file-producing tool paths seen in the current turn
+        "_turn_refs": [],  # Build A: workdir paths the current turn's prose / tool inputs point at
+        "_work_sweep_since": time.time(),  # Build A: workdir sweep watermark (see the block comment)
+        "_work_sweep_seen": {},  # Build A: swept path -> mtime last announced
         "_artifact_counter": 0,  # Build A: next artifact cache key
     }
     try:
@@ -2872,6 +3029,31 @@ async def session_artifact(
     if not entry:
         raise HTTPException(status_code=404, detail="no artifact under that key")
     return Response(content=entry["data"], media_type=entry["media_type"])
+
+
+@app.post("/api/session/{session_id}/harvest")
+async def session_harvest(
+    session_id: str,
+    payload: SessionHarvestRequest,
+    x_app_secret: str = Header(None),
+):
+    """Harvest one sandbox file by path, on request (Artifacts
+    Build A, capture-gap fix). The turn harvest only sees the
+    current turn's candidates; when the app spots a workdir path in
+    a settled reply that no marker covered — the file was produced
+    in an earlier turn, or a poll boundary split the turn — it asks
+    here. The referenced rules apply (see _harvest_one): a
+    harvestable file answers its marker (harvested, or failed with
+    the reason when the file provably exists but cannot be taken);
+    a path with nothing harvestable at it — outside the working
+    directory, missing, unreadable — is a 404, never a failed
+    artifact, because a mention is not a promise."""
+    check_app_secret(x_app_secret)
+    session = _get_session_or_404(session_id)
+    marker = _harvest_one(session, payload.path, produced=False)
+    if marker is None:
+        raise HTTPException(status_code=404, detail="no harvestable file at that path")
+    return marker
 
 
 @app.get("/api/session/{session_id}")
