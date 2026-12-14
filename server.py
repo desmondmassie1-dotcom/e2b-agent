@@ -396,7 +396,14 @@ async def health():
         "openrouter_configured": openrouter_configured(),
         "openrouter_key_valid": key_valid,
         "openrouter_key_detail": key_detail or None,
+        "recovered_sessions": _recovered_sessions["count"],
+        "recovery_error": _recovered_sessions["error"],
     }
+
+
+@app.on_event("startup")
+async def _startup_recover_sessions():
+    asyncio.create_task(_recover_sessions())
 
 
 @app.get("/")
@@ -826,13 +833,20 @@ def _run_work_job(job):
             pass
 
 
-def _create_desktop():
+def _create_desktop(metadata=None):
     from e2b_desktop import Sandbox
 
+    kwargs = {}
+    if metadata:
+        # Durability (2026-12-14): E2B itself is the session registry.
+        # Tagged sandboxes are listable after any server restart, so a
+        # deploy/crash reattaches instead of orphaning live work.
+        kwargs["metadata"] = {str(k): str(v) for k, v in metadata.items() if v is not None}
     return Sandbox.create(
         api_key=os.environ["E2B_API_KEY"],
         timeout=WORK_SANDBOX_TIMEOUT,
         resolution=(1280, 800),
+        **kwargs,
         # The stream URL is loaded in a browser iframe, which cannot send
         # the e2b-traffic-access-token header — without this, E2B's proxy
         # answers 403 "Missing traffic access token". Public traffic keeps
@@ -1319,6 +1333,10 @@ async def video_status(job_id: str, x_app_secret: str | None = Header(default=No
 SESSION_DIR = "/home/user/work/session"
 SESSION_INBOX_DIR = SESSION_DIR + "/inbox"
 SESSION_EVENTS_PATH = SESSION_DIR + "/events.jsonl"
+# Durability descriptor inside the sandbox: everything a restarted
+# server needs to reattach this session (never the run token — that
+# lives only in the runner process env, preserved by pause).
+SESSION_REGISTRY_PATH = SESSION_DIR + "/registry.json"
 SESSION_LOG_PATH = SESSION_DIR + "/session.log"
 SESSION_RUNNER_PATH = SESSION_DIR + "/runner.py"
 # Runtime sessions (Agentic Runtime V1) also get the bridge CLI in
@@ -1356,10 +1374,14 @@ ARCHETYPE_HARNESS_PROMPT = """You are an Archetype agent working on your own com
 - Memory: use the standing context you were given; do not make the user repeat themselves. When you learn a durable fact, preference, or decision, record it through whatever memory tool your instructions give you.
 - Finish with the result first, in plain words: what is done, what you verified, and the one thing (if any) that still needs the user. Never report a lead as a deal, a draft as sent, or a plan as done."""
 
-MAX_CONCURRENT_SESSIONS = 3  # live (not-yet-ended) sessions
-MAX_SESSIONS = 50  # in-memory session store cap; ended/error evicted first
+MAX_CONCURRENT_SESSIONS = 3  # ACTIVE (unpaused) sandboxes; paused sessions hold no slot
+MAX_SESSIONS = 500  # registry cap; ended/error evicted first, paused are cheap
 SESSION_PAUSE_GRACE_SECONDS = 60  # idle-after-waiting before the sandbox pauses
-SESSION_IDLE_KILL_SECONDS = 2 * 3600  # paused this long -> conversation ends
+# Paused sandboxes cost $0 and wholesaling runs on human time (approval
+# answered after work, seller reply tomorrow): a paused session lives
+# 7 days, not 2 hours (Desmond, 2026-12-14 — durability gates running
+# the business on Archetype).
+SESSION_IDLE_KILL_SECONDS = 7 * 24 * 3600  # paused this long -> conversation ends
 SESSION_IDLE_REAP_SECONDS = 15 * 60  # no user/agent activity this long -> the reaper ends the session
 SESSION_REAP_INTERVAL_SECONDS = 60  # idle reaper scan cadence
 SESSION_SYNC_INTERVAL = 1.5  # seconds between events.jsonl polls
@@ -2865,6 +2887,11 @@ def _ingest_runner_event(session, event):
     if not isinstance(event, dict) or not isinstance(event.get("kind"), str):
         return
     kind = event["kind"]
+    # Replay (durability reattach): folding history back into the
+    # record must not re-fire side effects — no fresh screenshots of
+    # today's screen for yesterday's steps, no artifact re-harvest,
+    # no pause/kill timers from stale events.
+    replaying = bool(session.get("_replaying"))
     # Any runner event is agent activity: a long turn that keeps
     # producing events is not idle, however long it runs. Heartbeat
     # status events are the exception — they narrate a silence, they
@@ -2878,7 +2905,7 @@ def _ingest_runner_event(session, event):
     # occupy. The capture runs BEFORE the append so a slow or failed
     # screenshot can never lose the event itself — and it is wrapped
     # so it can never raise into ingestion.
-    if kind == "tool" and _is_computer_action(event.get("name"), event.get("input")):
+    if not replaying and kind == "tool" and _is_computer_action(event.get("name"), event.get("input")):
         tool_id = event.get("id")
         if isinstance(tool_id, str) and tool_id:
             session.setdefault("_shot_pending", {})[tool_id] = True
@@ -2916,7 +2943,7 @@ def _ingest_runner_event(session, event):
     elif kind == "text":
         for ref in _referenced_work_paths(event.get("text")):
             session.setdefault("_turn_refs", []).append(ref)
-    elif kind == "turn_done":
+    elif kind == "turn_done" and not replaying:
         try:
             artifact_markers = _harvest_turn_artifacts(session)
         except Exception:
@@ -2941,7 +2968,7 @@ def _ingest_runner_event(session, event):
                 e.get("kind") == "user_message" for e in session["events"]
             )
             session["status"] = "working" if has_open_turn else "waiting"
-            if not has_open_turn:
+            if not has_open_turn and not replaying:
                 _schedule_session_pause(session)
     elif kind == "turn_started":
         session["status"] = "working"
@@ -2955,7 +2982,8 @@ def _ingest_runner_event(session, event):
         }
         if session["status"] != "ended":
             session["status"] = "waiting"
-        _schedule_session_pause(session)
+        if not replaying:
+            _schedule_session_pause(session)
     elif kind == "turn_done":
         # Both cost figures in stream-json are cumulative for the
         # Claude session, so the latest value wins rather than a
@@ -2974,7 +3002,8 @@ def _ingest_runner_event(session, event):
         session["pending_question"] = None
         if session["status"] != "ended":
             session["status"] = "waiting"
-        _schedule_session_pause(session)
+        if not replaying:
+            _schedule_session_pause(session)
     elif kind == "error":
         if session["status"] != "ended":
             _freeze_session_active_time(session)
@@ -2984,8 +3013,9 @@ def _ingest_runner_event(session, event):
             # message route 409s it), so it is over: stop its sandbox
             # and give its slot back now instead of leaking both
             # until a restart.
-            _kill_session_sandbox(session)
-            _release_session_slot(session)
+            if not replaying:
+                _kill_session_sandbox(session)
+                _release_session_slot(session)
         _cancel_session_timer(session, "_pause_timer")
 
 
@@ -3045,6 +3075,10 @@ def _pause_session(session):
     _freeze_session_active_time(session)
     session["status"] = "paused"
     session["paused_at"] = time.time()
+    # A paused sandbox burns nothing and holds no concurrency slot;
+    # resume re-acquires. This is what lets many seats wait on human
+    # approvals at once while only a few run (2026-12-14).
+    _release_session_slot(session)
     timer = threading.Timer(
         SESSION_IDLE_KILL_SECONDS, _expire_session, args=(session,)
     )
@@ -3112,13 +3146,21 @@ async def _resume_session(session):
     Claude session back exactly where they froze."""
     from e2b_desktop import Sandbox
 
+    if session.get("_slot_released"):
+        # Paused sessions hold no slot; becoming active takes one.
+        await asyncio.wait_for(_session_semaphore.acquire(), timeout=30)
+        session["_slot_released"] = False
     _cancel_session_timer(session, "_kill_timer")
-    desktop = await asyncio.to_thread(
-        Sandbox.connect,
-        session["sandbox_id"],
-        api_key=os.environ["E2B_API_KEY"],
-        timeout=WORK_SANDBOX_TIMEOUT,
-    )
+    try:
+        desktop = await asyncio.to_thread(
+            Sandbox.connect,
+            session["sandbox_id"],
+            api_key=os.environ["E2B_API_KEY"],
+            timeout=WORK_SANDBOX_TIMEOUT,
+        )
+    except Exception:
+        _release_session_slot(session)
+        raise
     session["_desktop"] = desktop
     session["_active_started_at"] = time.time()
     try:
@@ -3127,8 +3169,214 @@ async def _resume_session(session):
         pass  # the pre-pause stream may still be live; keep its URL
     session["status"] = "waiting"
     session["paused_at"] = None
-    await asyncio.to_thread(_sync_session_events, session)
+    if not session["events"]:
+        # Recovered placeholder: replay history into the record and
+        # restore the inbox sequence so new deliveries never reuse a
+        # filename the runner already marked seen.
+        session["_replaying"] = True
+        try:
+            await asyncio.to_thread(_sync_session_events, session)
+            await asyncio.to_thread(_restore_inbox_seq, session)
+        finally:
+            session["_replaying"] = False
+        if session["status"] not in ("error", "ended"):
+            session["status"] = "waiting"
+            _schedule_session_pause(session)
+    else:
+        await asyncio.to_thread(_sync_session_events, session)
     session["_sync_task"] = asyncio.create_task(_session_sync_loop(session))
+
+
+def _restore_inbox_seq(session):
+    desktop = session.get("_desktop")
+    if desktop is None:
+        return
+    try:
+        entries = desktop.files.list(SESSION_INBOX_DIR)
+    except Exception:
+        return
+    highest = session.get("_inbox_seq", 0)
+    for entry in entries or []:
+        name = getattr(entry, "name", None) or (
+            entry.get("name") if isinstance(entry, dict) else ""
+        )
+        stem = str(name).split(".")[0]
+        if stem.isdigit():
+            highest = max(highest, int(stem))
+    session["_inbox_seq"] = highest
+
+
+# --- Durability: session recovery after server restart (2026-12-14) ---
+# E2B is the registry: session sandboxes carry metadata tags, paused
+# ones cost $0 for up to 7 days, and the descriptor + event log live
+# inside the sandbox. On boot the server lists tagged sandboxes and
+# reattaches: running ones reconnect + replay; paused ones register
+# as placeholders that resume (with replay) on the next message or
+# answer. A deploy or crash no longer orphans live business state.
+
+_recovered_sessions = {"count": 0, "at": None, "error": None}
+
+
+def _recovered_session_record(session_id, sandbox_id, metadata, status):
+    now = time.time()
+    try:
+        created_at = float(metadata.get("archetype_created_at") or now)
+    except (TypeError, ValueError):
+        created_at = now
+    runtime = None
+    if metadata.get("archetype_org_id") or metadata.get("archetype_agent_id"):
+        runtime = {
+            "app_url": None,
+            "run_token": None,
+            "organization_id": metadata.get("archetype_org_id") or None,
+            "agent_id": metadata.get("archetype_agent_id") or None,
+        }
+    return {
+        "id": session_id,
+        "provider": metadata.get("archetype_provider") or "anthropic",
+        "model": None,
+        "provider_notice": None,
+        "effective_model": metadata.get("archetype_model") or None,
+        "status": status,
+        "sandbox_id": sandbox_id,
+        "stream_url": None,
+        "events": [],
+        "pending_question": None,
+        "totals": {"turns": 0, "cost_usd": 0.0, "cost_reported": False, "cost_basis": None},
+        "error": None,
+        "created_at": created_at,
+        "last_activity_at": now,
+        "paused_at": now if status == "paused" else None,
+        "_runtime": runtime,
+        "_active_seconds": 0.0,
+        "_active_started_at": now,
+        "_desktop": None,
+        "_lock": threading.Lock(),
+        "_events_lines": 0,
+        "_inbox_seq": 0,
+        "_pause_timer": None,
+        "_kill_timer": None,
+        "_sync_task": None,
+        "_setup_task": None,
+        "_loop": None,
+        "_slot_released": True,
+        "_screenshots": {},
+        "_shot_pending": {},
+        "_artifacts": {},
+        "_turn_writes": [],
+        "_turn_refs": [],
+        "_work_sweep_since": now,
+        "_work_sweep_seen": {},
+        "_artifact_counter": 0,
+        "_recovered": True,
+        "_replaying": False,
+    }
+
+
+def _list_tagged_session_sandboxes():
+    from e2b_desktop import Sandbox
+
+    paginator = Sandbox.list(
+        api_key=os.environ["E2B_API_KEY"],
+        query={"metadata": {"archetype_kind": "session"}},
+    )
+    found = []
+    while True:
+        items = paginator.next_items()
+        found.extend(items or [])
+        if not getattr(paginator, "has_next", False):
+            break
+    return found
+
+
+async def _recover_sessions():
+    if not os.environ.get("E2B_API_KEY"):
+        return
+    try:
+        sandboxes = await asyncio.to_thread(_list_tagged_session_sandboxes)
+    except Exception as exc:
+        _recovered_sessions["error"] = str(exc)[:300]
+        print(f"[sessions] recovery list failed: {exc}", flush=True)
+        return
+    recovered = 0
+    for info in sandboxes:
+        metadata = getattr(info, "metadata", None) or {}
+        session_id = metadata.get("archetype_session_id")
+        sandbox_id = getattr(info, "sandbox_id", None) or getattr(info, "sandboxId", None)
+        state = str(getattr(info, "state", "") or "").lower()
+        if not session_id or not sandbox_id:
+            continue
+        with _sessions_lock:
+            known = session_id in agent_sessions
+        if known:
+            continue
+        if "paused" in state:
+            session = _recovered_session_record(session_id, sandbox_id, metadata, "paused")
+            session["_loop"] = asyncio.get_running_loop()
+            timer = threading.Timer(
+                SESSION_IDLE_KILL_SECONDS, _expire_session, args=(session,)
+            )
+            timer.daemon = True
+            session["_kill_timer"] = timer
+            timer.start()
+            _register_session(session)
+            recovered += 1
+            continue
+        # Running: reconnect and replay so status/totals/pending
+        # question reflect reality, then keep syncing.
+        session = _recovered_session_record(session_id, sandbox_id, metadata, "waiting")
+        session["_loop"] = asyncio.get_running_loop()
+        try:
+            from e2b_desktop import Sandbox
+
+            desktop = await asyncio.to_thread(
+                Sandbox.connect,
+                sandbox_id,
+                api_key=os.environ["E2B_API_KEY"],
+                timeout=WORK_SANDBOX_TIMEOUT,
+            )
+            session["_desktop"] = desktop
+            try:
+                raw = await asyncio.to_thread(desktop.files.read, SESSION_REGISTRY_PATH)
+                descriptor = json.loads(raw) if isinstance(raw, str) else {}
+                if isinstance(descriptor, dict):
+                    session["provider"] = descriptor.get("provider") or session["provider"]
+                    session["model"] = descriptor.get("model")
+                    session["effective_model"] = (
+                        descriptor.get("effective_model") or session["effective_model"]
+                    )
+                    session["provider_notice"] = descriptor.get("provider_notice")
+            except Exception:
+                pass
+            session["_replaying"] = True
+            try:
+                await asyncio.to_thread(_sync_session_events, session)
+                await asyncio.to_thread(_restore_inbox_seq, session)
+            finally:
+                session["_replaying"] = False
+            try:
+                session["stream_url"] = await asyncio.to_thread(_start_stream, desktop)
+            except Exception:
+                pass
+            # It is already running; take a slot if one is free.
+            try:
+                await asyncio.wait_for(_session_semaphore.acquire(), timeout=0.1)
+                session["_slot_released"] = False
+            except asyncio.TimeoutError:
+                pass
+            _register_session(session)
+            if session["status"] not in ("error", "ended"):
+                session["_sync_task"] = asyncio.create_task(_session_sync_loop(session))
+                if session["status"] == "waiting":
+                    _schedule_session_pause(session)
+            recovered += 1
+        except Exception as exc:
+            print(f"[sessions] recovery reattach failed {session_id}: {exc}", flush=True)
+    _recovered_sessions.update(
+        {"count": recovered, "at": time.time(), "error": None}
+    )
+    if recovered:
+        print(f"[sessions] recovered {recovered} session(s) after restart", flush=True)
 
 
 async def _deliver_session_inbox(session, entry):
@@ -3302,6 +3550,28 @@ async def _setup_session(session):
                 desktop.files.write, RUNTIME_BRIDGE_CLI_PATH, RUNTIME_BRIDGE_CLI_PY
             )
         await asyncio.to_thread(desktop.files.write, SESSION_EVENTS_PATH, "")
+        runtime = session.get("_runtime") or {}
+        await asyncio.to_thread(
+            desktop.files.write,
+            SESSION_REGISTRY_PATH,
+            json.dumps(
+                {
+                    "session_id": session["id"],
+                    "provider": session["provider"],
+                    "model": session["model"],
+                    "effective_model": session["effective_model"],
+                    "provider_notice": session.get("provider_notice"),
+                    "created_at": session["created_at"],
+                    "runtime": {
+                        "app_url": runtime.get("app_url"),
+                        "organization_id": runtime.get("organization_id"),
+                        "agent_id": runtime.get("agent_id"),
+                    }
+                    if runtime
+                    else None,
+                }
+            ),
+        )
         # A terminal on the desktop tails the readable session log, so the
         # Watch panel shows the work as it happens. Best effort.
         try:
@@ -3452,7 +3722,18 @@ async def _create_v3_session(provider, model, runtime=None):
         "_artifact_counter": 0,  # Build A: next artifact cache key
     }
     try:
-        desktop = await asyncio.to_thread(_create_desktop)
+        desktop = await asyncio.to_thread(
+            _create_desktop,
+            {
+                "archetype_kind": "session",
+                "archetype_session_id": session["id"],
+                "archetype_provider": provider,
+                "archetype_model": session["effective_model"] or "",
+                "archetype_org_id": (runtime or {}).get("organization_id") or "",
+                "archetype_agent_id": (runtime or {}).get("agent_id") or "",
+                "archetype_created_at": str(int(session["created_at"])),
+            },
+        )
         session["_desktop"] = desktop
         session["sandbox_id"] = desktop.sandbox_id
         session["stream_url"] = await asyncio.to_thread(_start_stream, desktop)
@@ -3722,14 +4003,16 @@ async def session_answer(
         raise HTTPException(
             status_code=409, detail=f"session is {session['status']}"
         )
-    pending = session.get("pending_question")
-    if not pending or pending.get("id") != payload.question_id:
-        raise HTTPException(status_code=409, detail="no such pending question")
     if session["status"] == "paused":
+        # Resume first: a recovered placeholder only learns its
+        # pending question by replaying history on resume.
         try:
             await _resume_session(session)
         except Exception as exc:
             raise HTTPException(status_code=502, detail=f"failed to resume sandbox: {exc}")
+    pending = session.get("pending_question")
+    if not pending or pending.get("id") != payload.question_id:
+        raise HTTPException(status_code=409, detail="no such pending question")
     _cancel_session_timer(session, "_pause_timer")
     session["status"] = "working"
     session["pending_question"] = None
@@ -3951,7 +4234,11 @@ def _reap_idle_sessions_once(now=None):
         candidates = list(agent_sessions.values())
     reaped = 0
     for session in candidates:
-        if session["status"] in ("ended", "error"):
+        # Paused sessions are exempt: they cost $0, hold no slot, and
+        # their lifetime is the 7-day kill timer's job. Reaping them
+        # at 15 idle minutes silently capped every approval wait —
+        # the exact durability failure this fixes (2026-12-14).
+        if session["status"] in ("ended", "error", "paused"):
             continue
         last_activity = session.get("last_activity_at", session.get("created_at"))
         if last_activity is None:
