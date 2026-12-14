@@ -3473,7 +3473,11 @@ async def _create_v3_session(provider, model, runtime=None):
         raise HTTPException(status_code=502, detail=f"failed to start desktop sandbox: {exc}")
 
     if provider_notice:
-        _session_append_event(session, {"kind": "status", "text": provider_notice})
+        # persistent: the app must not fold this fact into the
+        # liveness line, where the next status would overwrite it.
+        _session_append_event(
+            session, {"kind": "status", "text": provider_notice, "persistent": True}
+        )
     _register_session(session)
     session["_setup_task"] = asyncio.create_task(_setup_session(session))
     return session
