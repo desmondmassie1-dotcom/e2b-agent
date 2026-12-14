@@ -3276,14 +3276,19 @@ def _recovered_session_record(session_id, sandbox_id, metadata, status):
 def _list_tagged_session_sandboxes():
     from e2b_desktop import Sandbox
 
-    paginator = Sandbox.list(
-        api_key=os.environ["E2B_API_KEY"],
-        query={"metadata": {"archetype_kind": "session"}},
-    )
+    # No server-side query: SDK query shapes vary by version (a dict
+    # query crashed recovery on first deploy, 2026-12-14). List all
+    # running+paused and filter by tag client-side.
+    paginator = Sandbox.list(api_key=os.environ["E2B_API_KEY"])
     found = []
     while True:
         items = paginator.next_items()
-        found.extend(items or [])
+        for item in items or []:
+            metadata = getattr(item, "metadata", None) or (
+                item.get("metadata") if isinstance(item, dict) else None
+            ) or {}
+            if metadata.get("archetype_kind") == "session":
+                found.append(item)
         if not getattr(paginator, "has_next", False):
             break
     return found
@@ -3300,10 +3305,15 @@ async def _recover_sessions():
         return
     recovered = 0
     for info in sandboxes:
-        metadata = getattr(info, "metadata", None) or {}
+        if isinstance(info, dict):
+            metadata = info.get("metadata") or {}
+            sandbox_id = info.get("sandbox_id") or info.get("sandboxId") or info.get("sandboxID")
+            state = str(info.get("state") or "").lower()
+        else:
+            metadata = getattr(info, "metadata", None) or {}
+            sandbox_id = getattr(info, "sandbox_id", None) or getattr(info, "sandboxId", None)
+            state = str(getattr(info, "state", "") or "").lower()
         session_id = metadata.get("archetype_session_id")
-        sandbox_id = getattr(info, "sandbox_id", None) or getattr(info, "sandboxId", None)
-        state = str(getattr(info, "state", "") or "").lower()
         if not session_id or not sandbox_id:
             continue
         with _sessions_lock:
