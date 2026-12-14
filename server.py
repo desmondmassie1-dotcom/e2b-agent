@@ -396,6 +396,7 @@ async def health():
         "openrouter_configured": openrouter_configured(),
         "openrouter_key_valid": key_valid,
         "openrouter_key_detail": key_detail or None,
+        "durability": "e2b-registry-v1",
         "recovered_sessions": _recovered_sessions["count"],
         "recovery_error": _recovered_sessions["error"],
     }
