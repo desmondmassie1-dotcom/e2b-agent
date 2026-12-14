@@ -533,6 +533,13 @@ def _format_claude_line(job, line):
     etype = event.get("type")
     if etype == "system" and event.get("subtype") == "init":
         _job_log(job, f"[claude] session started · model {event.get('model', '?')}")
+    elif etype == "system" and event.get("subtype") == "api_retry":
+        _job_log(
+            job,
+            f"[claude] model provider retry {event.get('attempt', '?')}"
+            f"/{event.get('max_retries', '?')}"
+            + (f" · HTTP {event['error_status']}" if event.get("error_status") else ""),
+        )
     elif etype == "assistant":
         for block in (event.get("message") or {}).get("content") or []:
             if not isinstance(block, dict):
@@ -664,6 +671,10 @@ def _run_work_job(job):
             f"model {job['effective_model'] or 'claude-code default'} · workdir {WORK_DIR}",
         )
         desktop.commands.run(f"mkdir -p {WORK_DIR}", timeout=60)
+        try:
+            desktop.files.write(COMPUTER_CLI_PATH, COMPUTER_CLI_PY)
+        except Exception:
+            pass  # GUI hands are best-effort in work mode; the task still runs
 
         step = "installing Claude Code"
         if not _claude_available(desktop):
@@ -681,6 +692,8 @@ def _run_work_job(job):
             + "claude -p "
             + shlex.quote(job["task"])
             + " --output-format stream-json --verbose --dangerously-skip-permissions"
+            + " --append-system-prompt "
+            + shlex.quote(ARCHETYPE_HARNESS_PROMPT)
         )
         if job["provider"] == "anthropic" and job["model"]:
             # Anthropic mode pins the model with the CLI flag; OpenRouter mode
@@ -1239,6 +1252,37 @@ SESSION_RUNNER_PATH = SESSION_DIR + "/runner.py"
 # the sandbox working directory — the agent's tool for every
 # Archetype operation, called like any other command.
 RUNTIME_BRIDGE_CLI_PATH = WORK_DIR + "/archetype-bridge.py"
+# Every session also gets the computer CLI in the working directory
+# (Muse-like harness, 2026-12-13): the agent's real hands on the
+# desktop — screenshot, mouse, keyboard, app launch. Before this,
+# sessions had NO computer-use tool at all: Claude Code's Bash/file
+# tools never touch the GUI, so the Watch screen sat still while the
+# agent "drove". The CLI is written into the sandbox at setup; the
+# harness prompt below teaches the screenshot -> act -> screenshot
+# loop, and _is_computer_action recognizes its calls so the Watch
+# panel captures step evidence for them.
+COMPUTER_CLI_PATH = WORK_DIR + "/archetype-computer.py"
+
+# The harness operating contract, appended to Claude Code's system
+# prompt for every session (via the ARCHETYPE_HARNESS_PROMPT env the
+# runner reads). This is the behavior layer that makes an Archetype
+# agent work like a personal agent instead of a chatbot: own the
+# outcome, plan visibly, use tools instead of describing, verify
+# before claiming done, and stop only at a real gate. It is generic
+# Archetype doctrine — the agent's own instructions and the
+# organization's context still define WHO it is and WHAT it may do;
+# this defines HOW it works. Kept short: it rides every turn.
+ARCHETYPE_HARNESS_PROMPT = """You are an Archetype agent working on your own computer for your organization. Work like an operator who owns the outcome, not a chatbot that describes one.
+
+- Objective first: carry the request through to its result. Do the preparation and verification yourself; ask the user only for a missing decision, a consequential choice, or permission you do not have. When an instruction conflicts with the objective or a standing rule you were given, stop and flag the conflict instead of executing literally.
+- Plan visibly on multi-step work: state the steps, keep them current as you go, and delegate independent sub-tasks to subagents when that is faster.
+- Use your tools instead of describing what you would do. Prefer files, APIs, and commands; use the desktop GUI only when the task truly needs a screen.
+- Your computer: `python3 archetype-computer.py` in your working directory drives this desktop. `screenshot` saves a PNG and prints its path — Read that file to see the screen. Also: move/click/double-click/right-click/drag X Y, type TEXT, key COMBO (e.g. ctrl+l, Return), scroll up|down N, launch APP, open-url URL, windows, cursor, size. GUI loop: screenshot first, act, screenshot again to verify the result before continuing. Never click blind.
+- Verify before you claim: a tool returning success is one step, not the outcome. Read back what you changed, check the result the user will actually see, and report only what the evidence shows. If something failed or is unverified, say so plainly with what you tried.
+- Gates: before sending anything to another person, spending money, deleting or cancelling something, or signing the user up for anything, get their explicit approval for that exact action unless they already gave it in this conversation. Everything else, just do.
+- Memory: use the standing context you were given; do not make the user repeat themselves. When you learn a durable fact, preference, or decision, record it through whatever memory tool your instructions give you.
+- Finish with the result first, in plain words: what is done, what you verified, and the one thing (if any) that still needs the user. Never report a lead as a deal, a draft as sent, or a plan as done."""
+
 MAX_CONCURRENT_SESSIONS = 3  # live (not-yet-ended) sessions
 MAX_SESSIONS = 50  # in-memory session store cap; ended/error evicted first
 SESSION_PAUSE_GRACE_SECONDS = 60  # idle-after-waiting before the sandbox pauses
@@ -1250,8 +1294,8 @@ SESSION_SYNC_INTERVAL = 1.5  # seconds between events.jsonl polls
 # --- Step screenshots (Universal Agent Harness, Build 4) ---------------------
 # The Watch panel's step log shows one screenshot per MEANINGFUL
 # computer action — the screen as evidence, not the interface. The
-# runner's tool stream is Claude Code's ordinary toolset (there is
-# no dedicated computer-use tool wired into sessions), so the
+# runner's tool stream is Claude Code's ordinary toolset plus the
+# archetype-computer.py CLI (the session's GUI hands), so the
 # trigger set is defined over what the stream actually carries:
 #   - a tool whose name marks it as a computer-use tool ("computer",
 #     "computer_use", "mcp__computer__...", any future wiring), or
@@ -1277,9 +1321,9 @@ SESSION_SYNC_INTERVAL = 1.5  # seconds between events.jsonl polls
 SCREENSHOT_MAX_PER_SESSION = 48  # bounded cache; oldest evicted first
 SCREENSHOT_MAX_WIDTH = 960  # stored images are downscaled to this width
 _DESKTOP_COMMAND_PATTERNS = (
-    "xdotool", "ydotool", "xte ", "wmctrl", "scrot", "gnome-screenshot",
-    "pyautogui", "google-chrome", "chromium", "firefox", "xdg-open",
-    "gtk-launch",
+    "archetype-computer", "xdotool", "ydotool", "xte ", "wmctrl", "scrot",
+    "gnome-screenshot", "pyautogui", "google-chrome", "chromium", "firefox",
+    "xdg-open", "gtk-launch",
 )
 
 
@@ -1821,6 +1865,234 @@ def _harvest_turn_artifacts(session):
             markers.append(marker)
     return markers
 
+# The computer CLI, written into the sandbox working directory at
+# every session setup (see COMPUTER_CLI_PATH). Kept as a source
+# string so server.py stays a single deployable file.
+COMPUTER_CLI_PY = '''#!/usr/bin/env python3
+# Archetype computer CLI: the agent's hands on its own desktop.
+# Screenshot, mouse, keyboard, and app launch over xdotool/scrot,
+# printing one JSON object per call so the agent can parse results.
+# The loop it exists for: screenshot -> Read the PNG -> act ->
+# screenshot again to verify. Never click blind.
+import json
+import os
+import subprocess
+import sys
+import time
+
+os.environ.setdefault("DISPLAY", ":0")
+WORK_DIR = os.path.dirname(os.path.abspath(__file__))
+SHOT_DIR = os.path.join(WORK_DIR, "session", "screenshots")
+
+
+def emit(payload, code=0):
+    print(json.dumps(payload))
+    return code
+
+
+def run(argv, timeout=20):
+    try:
+        proc = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+        return proc.returncode, (proc.stdout or "").strip(), (proc.stderr or "").strip()
+    except FileNotFoundError:
+        return 127, "", argv[0] + " is not installed on this desktop"
+    except subprocess.TimeoutExpired:
+        return 124, "", argv[0] + " timed out"
+
+
+def xdotool(*args):
+    return run(["xdotool"] + [str(a) for a in args])
+
+
+def screen_size():
+    code, out, _ = xdotool("getdisplaygeometry")
+    if code == 0:
+        parts = out.split()
+        if len(parts) == 2 and all(p.isdigit() for p in parts):
+            return int(parts[0]), int(parts[1])
+    return None
+
+
+def clamp(x, y):
+    size = screen_size()
+    if size:
+        x = max(0, min(x, size[0] - 1))
+        y = max(0, min(y, size[1] - 1))
+    return x, y
+
+
+def coords(args, count):
+    if len(args) < count:
+        return None
+    try:
+        return [int(float(a)) for a in args[:count]]
+    except ValueError:
+        return None
+
+
+def screenshot(args):
+    os.makedirs(SHOT_DIR, exist_ok=True)
+    if args:
+        path = args[0]
+        if not os.path.isabs(path):
+            path = os.path.join(WORK_DIR, path)
+    else:
+        path = os.path.join(SHOT_DIR, "shot-%d.png" % int(time.time() * 1000))
+    attempts = [
+        ["scrot", "-o", path],
+        ["gnome-screenshot", "-f", path],
+        ["import", "-window", "root", path],
+        ["maim", path],
+    ]
+    errors = []
+    for argv in attempts:
+        code, _, err = run(argv, timeout=30)
+        if code == 0 and os.path.exists(path) and os.path.getsize(path) > 0:
+            size = screen_size()
+            return emit({
+                "ok": True,
+                "action": "screenshot",
+                "path": path,
+                "bytes": os.path.getsize(path),
+                "screen": {"width": size[0], "height": size[1]} if size else None,
+                "next": "Read this PNG file to see the screen, then act on what you see.",
+            })
+        errors.append(argv[0] + ": " + (err or ("exit " + str(code))))
+    return emit({"ok": False, "action": "screenshot", "errors": errors}, 1)
+
+
+def mouse(args, action):
+    pts = coords(args, 4 if action == "drag" else 2)
+    if pts is None:
+        return emit({"ok": False, "error": "usage: %s X Y%s" % (action, " X2 Y2" if action == "drag" else "")}, 2)
+    if action == "drag":
+        x1, y1 = clamp(pts[0], pts[1])
+        x2, y2 = clamp(pts[2], pts[3])
+        steps = [
+            ("mousemove", x1, y1),
+            ("mousedown", 1),
+            ("mousemove", "--sync", x2, y2),
+            ("mouseup", 1),
+        ]
+        for step in steps:
+            code, _, err = xdotool(*step)
+            if code != 0:
+                return emit({"ok": False, "action": action, "error": err or "xdotool failed"}, 1)
+        return emit({"ok": True, "action": action, "from": [x1, y1], "to": [x2, y2],
+                     "next": "Screenshot to verify the result."})
+    x, y = clamp(pts[0], pts[1])
+    code, _, err = xdotool("mousemove", "--sync", x, y)
+    if code != 0:
+        return emit({"ok": False, "action": action, "error": err or "xdotool failed"}, 1)
+    if action == "move":
+        return emit({"ok": True, "action": action, "x": x, "y": y})
+    button = {"click": "1", "right-click": "3", "middle-click": "2"}.get(action, "1")
+    click_args = ["click", "--repeat", "2", button] if action == "double-click" else ["click", button]
+    code, _, err = xdotool(*click_args)
+    if code != 0:
+        return emit({"ok": False, "action": action, "error": err or "xdotool failed"}, 1)
+    time.sleep(0.35)
+    return emit({"ok": True, "action": action, "x": x, "y": y,
+                 "next": "Screenshot to verify the result."})
+
+
+def main(argv):
+    if len(argv) < 2:
+        return emit({"ok": False, "error": "usage: archetype-computer.py <screenshot|move|click|double-click|right-click|drag|type|key|scroll|launch|open-url|windows|cursor|size> [args]"}, 2)
+    action = argv[1]
+    args = argv[2:]
+    if action == "screenshot":
+        return screenshot(args)
+    if action in ("move", "click", "double-click", "right-click", "middle-click", "drag"):
+        return mouse(args, action)
+    if action == "type":
+        text = " ".join(args)
+        if not text:
+            return emit({"ok": False, "error": "usage: type TEXT"}, 2)
+        code, _, err = run(["xdotool", "type", "--delay", "12", "--", text], timeout=60)
+        if code != 0:
+            return emit({"ok": False, "action": action, "error": err or "xdotool failed"}, 1)
+        return emit({"ok": True, "action": action, "chars": len(text),
+                     "next": "Screenshot to verify the text landed where you intended."})
+    if action == "key":
+        if not args:
+            return emit({"ok": False, "error": "usage: key COMBO (e.g. ctrl+l, Return, Tab)"}, 2)
+        code, _, err = xdotool("key", args[0])
+        if code != 0:
+            return emit({"ok": False, "action": action, "error": err or "xdotool failed"}, 1)
+        time.sleep(0.35)
+        return emit({"ok": True, "action": action, "key": args[0],
+                     "next": "Screenshot to verify the result."})
+    if action == "scroll":
+        direction = args[0] if args else "down"
+        amount = 5
+        if len(args) > 1:
+            try:
+                amount = max(1, min(50, int(args[1])))
+            except ValueError:
+                pass
+        button = "4" if direction == "up" else "5"
+        code, _, err = xdotool("click", "--repeat", str(amount), button)
+        if code != 0:
+            return emit({"ok": False, "action": action, "error": err or "xdotool failed"}, 1)
+        time.sleep(0.35)
+        return emit({"ok": True, "action": action, "direction": direction, "amount": amount,
+                     "next": "Screenshot to verify the result."})
+    if action == "launch":
+        if not args:
+            return emit({"ok": False, "error": "usage: launch APP [args...]"}, 2)
+        try:
+            subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                             start_new_session=True)
+        except FileNotFoundError:
+            return emit({"ok": False, "action": action, "error": args[0] + " is not installed on this desktop"}, 1)
+        time.sleep(1.5)
+        return emit({"ok": True, "action": action, "app": args[0],
+                     "next": "Screenshot to see the app window."})
+    if action == "open-url":
+        if not args:
+            return emit({"ok": False, "error": "usage: open-url URL"}, 2)
+        url = args[0]
+        for argv_try in (["google-chrome", url], ["chromium", url], ["xdg-open", url]):
+            try:
+                subprocess.Popen(argv_try, stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL, start_new_session=True)
+                time.sleep(2.0)
+                return emit({"ok": True, "action": action, "url": url, "browser": argv_try[0],
+                             "next": "Screenshot to see the page. Prefer WebFetch/API tools when a screen is not needed."})
+            except FileNotFoundError:
+                continue
+        return emit({"ok": False, "action": action, "error": "no browser found on this desktop"}, 1)
+    if action == "windows":
+        code, out, err = run(["wmctrl", "-l"])
+        if code != 0:
+            code, out, err = xdotool("search", "--onlyvisible", "--name", ".*", "getwindowname", "%@")
+        if code != 0:
+            return emit({"ok": False, "action": action, "error": err or "window list unavailable"}, 1)
+        return emit({"ok": True, "action": action,
+                     "windows": [line for line in out.splitlines() if line.strip()]})
+    if action == "cursor":
+        code, out, err = xdotool("getmouselocation", "--shell")
+        if code != 0:
+            return emit({"ok": False, "action": action, "error": err or "xdotool failed"}, 1)
+        pos = {}
+        for line in out.splitlines():
+            if "=" in line:
+                k, v = line.split("=", 1)
+                pos[k.strip().lower()] = v.strip()
+        return emit({"ok": True, "action": action, "cursor": pos})
+    if action == "size":
+        size = screen_size()
+        if not size:
+            return emit({"ok": False, "action": action, "error": "could not read display geometry"}, 1)
+        return emit({"ok": True, "action": action, "width": size[0], "height": size[1]})
+    return emit({"ok": False, "error": "unknown action: " + action}, 2)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
+'''
+
 # The runner program, written into the sandbox at session setup. It is kept
 # as a source string so server.py stays a single deployable file; the local
 # stub test extracts this constant and runs it against a fake `claude`.
@@ -1832,6 +2104,7 @@ SESSION_RUNNER_PY = '''#!/usr/bin/env python3
 import base64
 import json
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -1846,6 +2119,17 @@ WORK_DIR = os.path.dirname(SESSION_DIR)
 _events_lock = threading.Lock()
 _stdin_lock = threading.Lock()
 _pending = {}  # control request_id -> the original can_use_tool request
+# Liveness state (Muse-like harness, 2026-12-13). Before this, a
+# turn whose model call hung or retried produced NO events at all:
+# the thread and the desktop sat silent and the user could not tell
+# working from dead. Now every silence is narrated: provider retries
+# and stderr surface as status events, and a heartbeat names how
+# long the turn has waited since its last real activity.
+_ready = threading.Event()  # set when Claude Code's init event lands
+_turn_started_at = None  # monotonic time the open turn began
+_last_activity_at = time.monotonic()  # last non-heartbeat event
+_last_stderr = []  # bounded tail, for the exit error message
+HEARTBEAT_AFTER_SECONDS = 20
 
 
 def _brief(name, inp):
@@ -1919,16 +2203,43 @@ def _human(event):
         return "[session] turn finished" + suffix
     if kind == "error":
         return "[error] " + str(event.get("error", ""))
+    if kind == "status":
+        return "[status] " + str(event.get("text", ""))
     return "[" + str(kind) + "]"
 
 
 def emit(event):
+    global _last_activity_at
+    if not event.get("heartbeat"):
+        _last_activity_at = time.monotonic()
     line = json.dumps(event)
     with _events_lock:
         with open(EVENTS_PATH, "a", encoding="utf-8") as fh:
             fh.write(line + "\\n")
         with open(LOG_PATH, "a", encoding="utf-8") as fh:
             fh.write(_human(event) + "\\n")
+
+
+def status(text, heartbeat=False):
+    event = {"kind": "status", "text": str(text)[:500]}
+    if heartbeat:
+        event["heartbeat"] = True
+    emit(event)
+
+
+_SECRET_PATTERNS = (
+    re.compile(r"sk-[A-Za-z0-9_\\-]{8,}"),
+    re.compile(r"(?i)(bearer|api[_-]?key|auth[_-]?token)\\s*[:=]?\\s*\\S+"),
+)
+
+
+def _redact(text):
+    # stderr is surfaced to the thread now; provider errors must
+    # never carry a key into the event log with them.
+    out = str(text)
+    for pattern in _SECRET_PATTERNS:
+        out = pattern.sub("[redacted]", out)
+    return out[:500]
 
 
 def send(proc, payload):
@@ -1949,9 +2260,41 @@ def grant(proc, request_id, updated_input):
 
 
 def handle_event(proc, event):
+    global _turn_started_at
     etype = event.get("type")
     if etype == "system" and event.get("subtype") == "init":
+        _ready.set()
         emit({"kind": "ready", "model": event.get("model")})
+    elif etype == "system":
+        # Provider retries, compaction, and friends used to vanish:
+        # a model call retrying for minutes looked exactly like a
+        # dead agent. Narrate them.
+        subtype = event.get("subtype") or "system"
+        if subtype == "api_retry":
+            attempt = event.get("attempt")
+            max_retries = event.get("max_retries")
+            delay_ms = event.get("retry_delay_ms")
+            detail = "Model provider call failed; retrying"
+            if attempt is not None:
+                detail += " (attempt " + str(attempt)
+                if max_retries is not None:
+                    detail += " of " + str(max_retries)
+                detail += ")"
+            if isinstance(delay_ms, (int, float)) and delay_ms:
+                detail += " in " + format(delay_ms / 1000, ".0f") + "s"
+            if event.get("error_status"):
+                detail += " — HTTP " + str(event["error_status"])
+            status(detail + ".")
+        elif subtype == "compact_boundary":
+            status("Compacting conversation context to keep working.")
+        elif subtype not in ("init",):
+            status("Session update: " + str(subtype).replace("_", " ") + ".")
+    elif etype == "stream_event":
+        # Partial-message streaming (when the CLI emits it): the
+        # first sign of life from the model ends the silence.
+        inner = event.get("event") or {}
+        if inner.get("type") in ("message_start", "content_block_start"):
+            status("Model is responding.")
     elif etype == "control_request":
         request = event.get("request") or {}
         request_id = event.get("request_id")
@@ -2016,6 +2359,7 @@ def handle_event(proc, event):
                     "content": _result_text(block.get("content")),
                 })
     elif etype == "result":
+        _turn_started_at = None
         emit({
             "kind": "turn_done",
             "cost_usd": event.get("total_cost_usd"),
@@ -2047,7 +2391,51 @@ def read_stdout(proc):
                 handle_event(proc, event)
     except Exception:
         pass
-    emit({"kind": "error", "error": "Claude Code process exited"})
+    detail = "Claude Code process exited"
+    if _last_stderr:
+        detail += ": " + " | ".join(_last_stderr[-3:])
+    emit({"kind": "error", "error": detail[:1000]})
+
+
+def read_stderr(proc):
+    # stderr used to go to DEVNULL: auth failures, provider errors,
+    # and CLI crashes were invisible and the turn just hung. Surface
+    # each line as a (redacted) status event instead.
+    try:
+        for raw in proc.stderr:
+            line = _redact(raw.strip())
+            if not line:
+                continue
+            _last_stderr.append(line)
+            del _last_stderr[:-10]
+            status("Claude Code: " + line)
+    except Exception:
+        pass
+
+
+def heartbeat_loop(proc):
+    # While a turn is open and nothing real has happened for a
+    # while, say so — with numbers. Heartbeats are marked so the
+    # server does not mistake them for progress (its idle reaper
+    # still ends a truly hung session).
+    while proc.poll() is None:
+        time.sleep(5)
+        started = _turn_started_at
+        if started is None:
+            continue
+        idle = time.monotonic() - _last_activity_at
+        if idle >= HEARTBEAT_AFTER_SECONDS:
+            status(
+                "Still working — this turn has run "
+                + format(time.monotonic() - started, ".0f")
+                + "s; last activity "
+                + format(idle, ".0f")
+                + "s ago (waiting on the model or a tool).",
+                heartbeat=True,
+            )
+            # Re-arm from this heartbeat so the next one is a full
+            # interval later, without counting as real activity.
+            globals()["_last_activity_at"] = time.monotonic()
 
 
 def handle_answer(proc, entry):
@@ -2087,6 +2475,14 @@ def poll_inbox(proc):
             if not isinstance(entry, dict):
                 continue
             if entry.get("type") == "user_message":
+                # Hold the first message until Claude Code has
+                # actually initialized (bounded): sending into a
+                # half-started process made "turn started" precede
+                # "ready" and hid where the wait really was.
+                if not _ready.is_set():
+                    status("Starting the agent — waiting for Claude Code to initialize.")
+                    _ready.wait(timeout=120)
+                globals()["_turn_started_at"] = time.monotonic()
                 emit({"kind": "turn_started"})
                 blocks = [{"type": "text", "text": entry.get("text") or ""}]
                 # Attachments the server placed in the session's
@@ -2152,18 +2548,25 @@ def main():
     ]
     if len(sys.argv) > 2 and sys.argv[1] == "--model":
         cmd += ["--model", sys.argv[2]]
+    harness_prompt = os.environ.get("ARCHETYPE_HARNESS_PROMPT", "").strip()
+    if harness_prompt:
+        cmd += ["--append-system-prompt", harness_prompt]
     proc = subprocess.Popen(
         cmd,
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
         text=True,
         bufsize=1,
         cwd=WORK_DIR,
     )
-    emit({"kind": "ready", "model": None})
+    status("Starting Claude Code on this computer.")
     reader = threading.Thread(target=read_stdout, args=(proc,), daemon=True)
     reader.start()
+    err_reader = threading.Thread(target=read_stderr, args=(proc,), daemon=True)
+    err_reader.start()
+    heartbeat = threading.Thread(target=heartbeat_loop, args=(proc,), daemon=True)
+    heartbeat.start()
     poller = threading.Thread(target=poll_inbox, args=(proc,), daemon=True)
     poller.start()
     proc.wait()
@@ -2390,8 +2793,12 @@ def _ingest_runner_event(session, event):
         return
     kind = event["kind"]
     # Any runner event is agent activity: a long turn that keeps
-    # producing events is not idle, however long it runs.
-    session["last_activity_at"] = time.time()
+    # producing events is not idle, however long it runs. Heartbeat
+    # status events are the exception — they narrate a silence, they
+    # are not progress, and counting them would let a hung turn
+    # dodge the idle reaper forever.
+    if not event.get("heartbeat"):
+        session["last_activity_at"] = time.time()
     # Step screenshots (Build 4): a trigger tool call arms a capture
     # for its result; the completed result event carries the marker
     # and the bytes are cached under the seq this event is about to
@@ -2809,6 +3216,11 @@ async def _setup_session(session):
         await asyncio.to_thread(
             desktop.files.write, SESSION_RUNNER_PATH, SESSION_RUNNER_PY
         )
+        # The computer CLI: every session's GUI hands (screenshot /
+        # mouse / keyboard), taught by the harness prompt.
+        await asyncio.to_thread(
+            desktop.files.write, COMPUTER_CLI_PATH, COMPUTER_CLI_PY
+        )
         if session.get("_runtime"):
             # A runtime session's agent operates Archetype through the
             # bridge CLI; write it into the working directory before
@@ -2836,6 +3248,10 @@ async def _setup_session(session):
         if session["provider"] == "anthropic" and session["model"]:
             cmd += " --model " + shlex.quote(session["model"])
         envs = _claude_env(session["provider"], session["model"])
+        # The harness operating contract rides the runner's env; the
+        # runner appends it to Claude Code's system prompt. Not a
+        # secret — doctrine, identical for every session.
+        envs = {**envs, "ARCHETYPE_HARNESS_PROMPT": ARCHETYPE_HARNESS_PROMPT}
         runtime = session.get("_runtime")
         if runtime:
             # The run's capability token and the app URL ride in the
