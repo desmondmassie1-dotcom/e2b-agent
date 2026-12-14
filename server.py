@@ -320,13 +320,82 @@ def openrouter_configured():
     return bool(os.environ.get("OPENROUTER_API_KEY"))
 
 
+# Key preflight (2026-12-13): the Render OPENROUTER_API_KEY turned out
+# to be an expired key — every session burned ~5 minutes in Claude
+# Code's 10-attempt retry loop before failing 401, and /health still
+# said "configured". Presence is not validity. Before a session/work
+# job starts on OpenRouter, verify the key against /auth/key (cached
+# 60s); a definitively dead key falls back to Anthropic when available
+# (narrated, never silent) or fails fast with the real reason. A
+# network failure to verify proves nothing — proceed as before.
+_OPENROUTER_KEY_CACHE = {"at": 0.0, "status": None, "detail": ""}
+
+
+def _openrouter_key_status():
+    """(valid, detail): valid True/False when OpenRouter answered,
+    None when verification itself failed."""
+    now = time.time()
+    if now - _OPENROUTER_KEY_CACHE["at"] < 60:
+        return _OPENROUTER_KEY_CACHE["status"], _OPENROUTER_KEY_CACHE["detail"]
+    key = os.environ.get("OPENROUTER_API_KEY")
+    if not key:
+        return False, "OPENROUTER_API_KEY is not set on the server"
+    try:
+        resp = httpx.get(
+            "https://openrouter.ai/api/v1/auth/key",
+            headers={"Authorization": f"Bearer {key}"},
+            timeout=8,
+        )
+    except Exception:
+        return None, "could not verify the OpenRouter key"
+    if resp.status_code in (401, 403):
+        status, detail = False, f"OpenRouter key rejected (HTTP {resp.status_code}) — expired or revoked"
+    elif resp.status_code == 200:
+        status, detail = True, ""
+        try:
+            data = resp.json().get("data") or {}
+            remaining = data.get("limit_remaining")
+            if isinstance(remaining, (int, float)) and remaining <= 0:
+                status, detail = False, "OpenRouter key has no credit remaining on its limit"
+        except Exception:
+            pass
+    else:
+        return None, f"OpenRouter key check returned HTTP {resp.status_code}"
+    _OPENROUTER_KEY_CACHE.update({"at": now, "status": status, "detail": detail})
+    return status, detail
+
+
+def _resolve_provider(provider, model):
+    """Route around a dead OpenRouter key before any sandbox spins.
+    Returns (provider, model, notice). Raises 503 only when the chosen
+    provider is definitively unusable and no fallback exists."""
+    if provider != "openrouter":
+        return provider, model, None
+    valid, detail = _openrouter_key_status()
+    if valid is not False:
+        return provider, model, None
+    if anthropic_configured():
+        notice = (
+            f"{detail}. Fell back to the Anthropic provider for this run — "
+            "replace OPENROUTER_API_KEY on the agent server to restore the configured model."
+        )
+        print(f"[provider] {notice}", flush=True)
+        return "anthropic", None, notice
+    raise HTTPException(status_code=503, detail=detail)
+
+
 @app.get("/health")
 async def health():
+    key_valid, key_detail = (None, "")
+    if openrouter_configured():
+        key_valid, key_detail = await asyncio.to_thread(_openrouter_key_status)
     return {
         "ok": True,
         "keys_configured": keys_configured(),
         "anthropic_configured": anthropic_configured(),
         "openrouter_configured": openrouter_configured(),
+        "openrouter_key_valid": key_valid,
+        "openrouter_key_detail": key_detail or None,
     }
 
 
@@ -820,6 +889,9 @@ async def start_work(payload: WorkRequest, x_app_secret: str | None = Header(def
             status_code=503,
             detail="openrouter not configured: OPENROUTER_API_KEY is not set on the server",
         )
+    provider, model, provider_notice = await asyncio.to_thread(
+        _resolve_provider, provider, payload.model
+    )
     task = payload.task.strip()
     if not task:
         raise HTTPException(status_code=400, detail="task is empty")
@@ -835,8 +907,9 @@ async def start_work(payload: WorkRequest, x_app_secret: str | None = Header(def
         "id": str(uuid.uuid4()),
         "task": task,
         "provider": provider,
-        "model": payload.model,
-        "effective_model": payload.model or (DEFAULT_MODEL if provider == "openrouter" else None),
+        "model": model,
+        "provider_notice": provider_notice,
+        "effective_model": model or (DEFAULT_MODEL if provider == "openrouter" else None),
         "status": "starting",
         "sandbox_id": None,
         "stream_url": None,
@@ -3311,6 +3384,7 @@ def _session_start_response(session):
         "status": "starting",
         "provider": session["provider"],
         "model": session["model"],
+        "provider_notice": session.get("provider_notice"),
         "effective_model": session["effective_model"],
     }
 
@@ -3327,6 +3401,9 @@ async def _create_v3_session(provider, model, runtime=None):
     token stays server-side memory + sandbox env; it never enters a
     response (responses are hand-shaped) or an event.
     """
+    provider, model, provider_notice = await asyncio.to_thread(
+        _resolve_provider, provider, model
+    )
     try:
         await asyncio.wait_for(_session_semaphore.acquire(), timeout=0.1)
     except asyncio.TimeoutError:
@@ -3339,6 +3416,7 @@ async def _create_v3_session(provider, model, runtime=None):
         "id": str(uuid.uuid4()),
         "provider": provider,
         "model": model,
+        "provider_notice": provider_notice,
         "effective_model": model
         or (DEFAULT_MODEL if provider == "openrouter" else None),
         "status": "starting",
@@ -3394,6 +3472,8 @@ async def _create_v3_session(provider, model, runtime=None):
         _session_semaphore.release()
         raise HTTPException(status_code=502, detail=f"failed to start desktop sandbox: {exc}")
 
+    if provider_notice:
+        _session_append_event(session, {"kind": "status", "text": provider_notice})
     _register_session(session)
     session["_setup_task"] = asyncio.create_task(_setup_session(session))
     return session
