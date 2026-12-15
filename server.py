@@ -59,6 +59,7 @@ APP_SECRET come from the environment / hosting platform secrets only. Never
 hardcoded, never logged, never returned to clients.
 """
 import asyncio
+import ipaddress
 import json
 import mimetypes
 import os
@@ -155,6 +156,152 @@ def check_app_secret(x_app_secret):
     if expected and x_app_secret != expected:
         raise HTTPException(status_code=401, detail="Bad app secret")
 
+
+
+# --- Session browser policy (HIGH-1, 2026-12-15) ---------------------------
+# QA finding: the approval gates guarded a named tool that no longer
+# exists, while the live bridge-session CLI browsing (web-open/web-act
+# in archetype-computer.py) was ungated — a seat could click/type on
+# any public host, including sign-in pages. The fix is CLI-side
+# enforcement driven by a per-session policy the APP supplies at
+# session-create time (APP_SECRET-gated, like every endpoint here):
+#
+#   browser_policy: {act_hosts: [...], sign_in_hosts: [...]}
+#
+# Reading (web-open, web-act text) stays open on any public https
+# host. Acting (web-act click/type) requires the host to match
+# act_hosts (exact host, or *.suffix matching subdomains only).
+# Typing on a sign_in_hosts host is always denied
+# (SIGN_IN_HUMAN_ONLY) — credentials are human-only, takeover.
+# No policy supplied = act denied everywhere (safe default).
+#
+# Injection: the server writes the normalized policy to
+# BROWSER_POLICY_PATH inside the sandbox (chmod 444) BEFORE the
+# runner/agent starts, and the CLI reads that file on every
+# web-act. There is deliberately NO environment-variable channel:
+# the agent invokes the CLI from its own shell, so an env policy
+# would be agent-settable per invocation. Honest residual: the
+# agent has a shell in its own sandbox as the same user, so a
+# determined agent could chmod/rewrite the policy file, edit the
+# CLI, or drive Chrome directly. This is enforcement on the
+# sanctioned tool path (the seat's normal hands), not a sandbox
+# escape proof; the harness prompt forbids working around a
+# denial, and denials land in the browser audit event.
+BROWSER_POLICY_PATH = "/home/user/.archetype-browser-policy.json"
+_BROWSER_POLICY_MAX_HOSTS = 64
+_POLICY_BLOCKED_SUFFIXES = (
+    ".local", ".internal", ".intranet", ".corp", ".lan", ".home",
+    ".home.arpa",
+)
+
+
+class BrowserPolicyIn(BaseModel):
+    act_hosts: list[str] = []
+    sign_in_hosts: list[str] = []
+
+
+def _ip_is_public(ip):
+    # is_global alone admits multicast; exclude it and reserved.
+    return ip.is_global and not ip.is_multicast and not ip.is_reserved
+
+
+def _normalize_policy_host(entry):
+    """One policy entry -> normalized host pattern or None.
+    Exact public host, public IP literal, or *.suffix (subdomains
+    only). Schemes, ports, paths, credentials, bare wildcards,
+    local/private/numeric-form hosts are all invalid."""
+    if not isinstance(entry, str):
+        return None
+    host = entry.strip().lower().rstrip(".")
+    if not host or len(host) > 253 or any(
+            ch in host for ch in " /\\@:?#[]_\t\r\n"):
+        return None
+    wildcard = host.startswith("*.")
+    if wildcard:
+        host = host[2:]
+    elif "*" in host:
+        return None
+    if host == "localhost" or host.endswith(_POLICY_BLOCKED_SUFFIXES):
+        return None
+    labels = host.split(".")
+    if all(re.fullmatch(r"0x[0-9a-f]+|[0-9]+", label) for label in labels):
+        # IP form: only a canonical dotted-quad public address.
+        if wildcard or len(labels) != 4 or not all(
+                re.fullmatch(r"0|[1-9][0-9]{0,2}", label)
+                and int(label) <= 255 for label in labels):
+            return None
+        try:
+            if not _ip_is_public(ipaddress.ip_address(host)):
+                return None
+        except ValueError:
+            return None
+        return host
+    if len(labels) < 2 or not re.fullmatch(r"[a-z]{2,}", labels[-1]):
+        return None
+    if not all(re.fullmatch(r"[a-z0-9]([a-z0-9-]*[a-z0-9])?", label)
+               for label in labels):
+        return None
+    return ("*." + host) if wildcard else host
+
+
+def _normalize_browser_policy(raw):
+    """browser_policy payload -> {act_hosts, sign_in_hosts} with
+    normalized, deduped entries. None = safe default (act denied
+    everywhere). Raises ValueError with a plain-words detail on an
+    invalid entry — a bad policy must fail the create call, never
+    silently widen or narrow."""
+    if raw is None:
+        return {"act_hosts": [], "sign_in_hosts": []}
+    if isinstance(raw, BrowserPolicyIn):
+        raw = {"act_hosts": raw.act_hosts, "sign_in_hosts": raw.sign_in_hosts}
+    if not isinstance(raw, dict):
+        raise ValueError("browser_policy must be an object with "
+                         "act_hosts and sign_in_hosts lists")
+    out = {}
+    for key in ("act_hosts", "sign_in_hosts"):
+        entries = raw.get(key) or []
+        if not isinstance(entries, list):
+            raise ValueError(f"browser_policy.{key} must be a list of hosts")
+        if len(entries) > _BROWSER_POLICY_MAX_HOSTS:
+            raise ValueError(
+                f"browser_policy.{key} is capped at "
+                f"{_BROWSER_POLICY_MAX_HOSTS} hosts")
+        normalized = []
+        for entry in entries:
+            host = _normalize_policy_host(entry)
+            if host is None:
+                raise ValueError(
+                    f"browser_policy.{key} entry is not a valid public "
+                    f"host or *.suffix pattern: {str(entry)[:80]!r}")
+            if host not in normalized:
+                normalized.append(host)
+        out[key] = normalized
+    return out
+
+
+def _browser_policy_or_400(raw):
+    try:
+        return _normalize_browser_policy(raw)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+def _write_browser_policy(desktop, policy):
+    """Write the session's browser policy into the sandbox before
+    the agent starts; the CLI reads it on every web-act. chmod 444
+    so the sanctioned path cannot rewrite it casually (residual
+    same-user shell tamper is labeled at BROWSER_POLICY_PATH)."""
+    _run_check(
+        desktop,
+        "chmod 644 " + shlex.quote(BROWSER_POLICY_PATH) + " 2>/dev/null; true",
+        timeout=30,
+    )
+    desktop.files.write(
+        BROWSER_POLICY_PATH,
+        json.dumps({"version": 1, **_normalize_browser_policy(policy)}),
+    )
+    _run_check(desktop, "chmod 444 " + shlex.quote(BROWSER_POLICY_PATH),
+               timeout=30)
 
 class ChatRequest(BaseModel):
     message: str
@@ -540,6 +687,7 @@ class WorkRequest(BaseModel):
     task: str
     provider: str | None = None
     model: str | None = None
+    browser_policy: BrowserPolicyIn | None = None
 
 
 def _job_log(job, text):
@@ -756,6 +904,9 @@ def _run_work_job(job):
         desktop.commands.run(f"mkdir -p {WORK_DIR}", timeout=60)
         try:
             desktop.files.write(COMPUTER_CLI_PATH, COMPUTER_CLI_PY)
+            # HIGH-1: same browser policy as sessions. If this write
+            # fails the CLI default still denies act (fail closed).
+            _write_browser_policy(desktop, job.get("_browser_policy"))
         except Exception:
             pass  # GUI hands are best-effort in work mode; the task still runs
 
@@ -916,6 +1067,7 @@ async def start_work(payload: WorkRequest, x_app_secret: str | None = Header(def
     task = payload.task.strip()
     if not task:
         raise HTTPException(status_code=400, detail="task is empty")
+    browser_policy = _browser_policy_or_400(payload.browser_policy)
 
     try:
         await asyncio.wait_for(_work_semaphore.acquire(), timeout=0.1)
@@ -947,6 +1099,7 @@ async def start_work(payload: WorkRequest, x_app_secret: str | None = Header(def
         "_last_flush": 0.0,
         "_flush_disabled": False,
         "_task": None,
+        "_browser_policy": browser_policy,
     }
     try:
         desktop = await asyncio.to_thread(_create_desktop)
@@ -972,6 +1125,7 @@ async def start_work(payload: WorkRequest, x_app_secret: str | None = Header(def
         "provider": job["provider"],
         "model": job["model"],
         "effective_model": job["effective_model"],
+        "browser_policy": job["_browser_policy"],
     }
 
 
@@ -1063,6 +1217,12 @@ class BrowserCheckRequest(BaseModel):
     verb: str | None = None
     selector: str | None = None
     text: str | None = None
+    # HIGH-1: explicit policy for the check desktop. When omitted
+    # and verb is click/type, the secret-gated caller has explicitly
+    # authorized acting on this one URL, so the server synthesizes
+    # act_hosts=[url host] for the throwaway check desktop only.
+    # When supplied, it is respected exactly (it may deny).
+    browser_policy: BrowserPolicyIn | None = None
 
 
 _BROWSER_CHECK_VERBS = ("click", "type", "text", "profile-state")
@@ -1082,16 +1242,25 @@ def _browser_check_url_error(url):
     if not match:
         return "url must be a public https URL"
     host = match.group(1).lower().rstrip(".")
-    if host == "localhost" or host.endswith(".local") or "." not in host:
+    if (host == "localhost" or host.endswith(_POLICY_BLOCKED_SUFFIXES)
+            or "." not in host or "_" in host):
         return "url must be a public https URL"
     parts = host.split(".")
-    if all(part.isdigit() for part in parts):
-        if len(parts) != 4:
+    if all(re.fullmatch(r"0x[0-9a-f]+|[0-9]+", part) for part in parts):
+        # IP form (HIGH-1): decimal/octal/hex encodings such as
+        # 2130706433, 0x7f000001, 0177.0.0.1, 127.1 are blocked;
+        # only a canonical dotted-quad globally-routable address
+        # (is_global excludes private, loopback, CGNAT 100.64/10,
+        # link-local, multicast, reserved, documentation ranges)
+        # passes.
+        if len(parts) != 4 or not all(
+                re.fullmatch(r"0|[1-9][0-9]{0,2}", part)
+                and int(part) <= 255 for part in parts):
             return "url must be a public https URL"
-        a, b = int(parts[0]), int(parts[1])
-        if a in (0, 10, 127) or (a == 172 and 16 <= b <= 31) or (
-            a == 192 and b == 168
-        ) or (a == 169 and b == 254) or a >= 224:
+        try:
+            if not _ip_is_public(ipaddress.ip_address(host)):
+                return "url must be a public https URL"
+        except ValueError:
             return "url must be a public https URL"
         return None  # public IP literal
     if not re.match(r"^[a-z0-9]([a-z0-9.-]*[a-z0-9])?\.[a-z]{2,}$", host):
@@ -1141,7 +1310,8 @@ def _cli_json(desktop, args, timeout=90):
 
 
 def _browser_check(url, organization_id=None, mode="desktop",
-                   verb=None, selector=None, text=None):
+                   verb=None, selector=None, text=None,
+                   browser_policy=None):
     import base64 as _b64
 
     started = time.time()
@@ -1153,6 +1323,20 @@ def _browser_check(url, organization_id=None, mode="desktop",
         sandbox_id = getattr(desktop, "sandbox_id", None)
         _run_check(desktop, f"mkdir -p {WORK_DIR}", timeout=60)
         desktop.files.write(COMPUTER_CLI_PATH, COMPUTER_CLI_PY)
+        # HIGH-1 policy for the throwaway check desktop (see
+        # BrowserCheckRequest.browser_policy): supplied policy is
+        # respected exactly; otherwise an explicit secret-gated
+        # click/type verb authorizes this one host, and everything
+        # else gets the safe default (act denied).
+        if browser_policy is not None:
+            policy = _normalize_browser_policy(browser_policy)
+        elif (verb or "").strip().lower() in ("click", "type"):
+            host = _host_from_url(url)
+            policy = {"act_hosts": [host] if host else [],
+                      "sign_in_hosts": []}
+        else:
+            policy = {"act_hosts": [], "sign_in_hosts": []}
+        _write_browser_policy(desktop, policy)
         status_before = _cli_json(desktop, "browser-status")
         if mode == "headless":
             # sandbox-computer-v4 proof: headless Chromium tool opens the
@@ -1297,7 +1481,9 @@ async def desktop_browser_check(payload: BrowserCheckRequest,
             asyncio.to_thread(
                 _browser_check, url, payload.organization_id,
                 payload.mode if payload.mode in ("desktop", "headless") else "desktop",
-                payload.verb, payload.selector, payload.text),
+                payload.verb, payload.selector, payload.text,
+                _browser_policy_or_400(payload.browser_policy)
+                if payload.browser_policy is not None else None),
             timeout=300,
         )
     except asyncio.TimeoutError:
@@ -1642,6 +1828,7 @@ ARCHETYPE_HARNESS_PROMPT = """You are an Archetype agent working on your own com
 - Use your tools instead of describing what you would do. Prefer files, APIs, and commands; use the desktop GUI only when the task truly needs a screen.
 - Your computer: `python3 archetype-computer.py` in your working directory drives this desktop. `screenshot` saves a PNG and prints its path — Read that file to see the screen. Also: move/click/double-click/right-click/drag X Y, type TEXT, key COMBO (e.g. ctrl+l, Return), scroll up|down N, launch APP, web-open URL / web-act URL click|type|text ... (HEADLESS Chromium tool — use this for ALL agent browsing: real page load verified, screenshot filed for Watch, persistent profile; desktop GUI/open-url is only for human takeover), browser-status reports which browser this desktop really has, windows, cursor, size. GUI loop: screenshot first, act, screenshot again to verify the result before continuing. Never click blind.
 - Verify before you claim: a tool returning success is one step, not the outcome. Read back what you changed, check the result the user will actually see, and report only what the evidence shows. If something failed or is unverified, say so plainly with what you tried.
+- Browsing gate: web-open and web-act text (reading) work on any public https page. web-act click/type only work on hosts allowlisted for this session; everywhere else the CLI denies with HOST_NOT_ALLOWLISTED, and typing on a sign-in host is always denied with SIGN_IN_HUMAN_ONLY (credentials are human-only — ask the human to sign in via takeover). A denial is a gate, not an error to retry: do not retry it, do not work around it with GUI clicking, shell tools, or editing the CLI/policy. Report the host and what you needed to do there, and ask the human to allowlist it or do that step themselves.
 - Gates: before sending anything to another person, spending money, deleting or cancelling something, or signing the user up for anything, get their explicit approval for that exact action unless they already gave it in this conversation. Everything else, just do.
 - Memory: use the standing context you were given; do not make the user repeat themselves. When you learn a durable fact, preference, or decision, record it through whatever memory tool your instructions give you.
 - Finish with the result first, in plain words: what is done, what you verified, and the one thing (if any) that still needs the user. Never report a lead as a deal, a draft as sent, or a plan as done."""
@@ -2576,23 +2763,213 @@ def mouse(args, action):
 HEADLESS_PROFILE_DIR = os.path.expanduser("~/.archetype-browser-profile-headless")
 
 
+# HIGH-1 (2026-12-15): browser policy enforcement. Reading
+# (web-open, web-act text) is open on any public https host.
+# Acting (web-act click/type) requires the host to be allowlisted
+# in the per-session policy file the SERVER wrote before the agent
+# started (~/.archetype-browser-policy.json, chmod 444). No file /
+# unreadable / empty act_hosts = act denied everywhere (safe
+# default). Typing on a sign_in_hosts host is always denied:
+# credentials are human-only. Honest residual: the agent has a
+# shell as the same sandbox user, so this gates the sanctioned
+# tool path; it is not a sandbox-escape proof.
+BROWSER_POLICY_PATH = os.path.expanduser("~/.archetype-browser-policy.json")
+_BLOCKED_HOST_SUFFIXES = (".local", ".internal", ".intranet", ".corp",
+                          ".lan", ".home", ".home.arpa")
+
+
+def _ip_is_public(ip):
+    return ip.is_global and not ip.is_multicast and not ip.is_reserved
+
+
+def _is_ip_form(host):
+    import re as _re
+    return all(_re.fullmatch(r"0x[0-9a-f]+|[0-9]+", part)
+               for part in host.split("."))
+
+
+def _host_guard(host):
+    # Public-host check shared by the URL guard and policy entries.
+    import ipaddress
+    import re as _re
+    if not host or len(host) > 253 or "_" in host:
+        return "host is not a public hostname"
+    if host == "localhost" or host.endswith(_BLOCKED_HOST_SUFFIXES):
+        return "local hosts are blocked"
+    if _is_ip_form(host):
+        # Decimal/octal/hex IP encodings (2130706433, 0x7f000001,
+        # 0177.0.0.1, 127.1) are blocked outright; only a canonical
+        # dotted-quad globally-routable address passes (is_global
+        # excludes private, loopback, CGNAT 100.64/10, link-local,
+        # multicast, reserved and documentation ranges).
+        parts = host.split(".")
+        if len(parts) != 4 or not all(
+                _re.fullmatch(r"0|[1-9][0-9]{0,2}", part)
+                and int(part) <= 255 for part in parts):
+            return "non-canonical IP hosts are blocked"
+        try:
+            if not _ip_is_public(ipaddress.ip_address(host)):
+                return "private/loopback IPs are blocked"
+        except ValueError:
+            return "private/loopback IPs are blocked"
+        return None
+    labels = host.split(".")
+    if len(labels) < 2 or not _re.fullmatch(r"[a-z]{2,}", labels[-1]):
+        return "host is not a public hostname"
+    if not all(_re.fullmatch(r"[a-z0-9]([a-z0-9-]*[a-z0-9])?", label)
+               for label in labels):
+        return "host is not a public hostname"
+    return None
+
+
+def _url_host(url):
+    import re as _re
+    if not isinstance(url, str):
+        return None
+    m = _re.match(r"^https://([^/@:?#\\s]+)(?::[0-9]+)?(?:[/?#]\\S*)?$",
+                  url.strip(), _re.IGNORECASE)
+    return m.group(1).lower().rstrip(".") if m else None
+
+
 def _url_guard(url):
+    # https only, for reading and acting alike (HIGH-1): no http,
+    # no credentials in the URL, no local/private/numeric-form
+    # hosts, no IPv6 literals.
     import re as _re
     if not url or url.startswith("-"):
         return "url must not start with -"
-    m = _re.match(r"^(https?)://([^/@:]+)(?::\\d+)?(?:/\\S*)?$", url)
+    if len(url) > 2000 or any(ord(ch) < 33 or ord(ch) == 127
+                              for ch in url) or "\\\\" in url:
+        return "url must be https://host[/path]"
+    m = _re.match(r"^https://([^/@:?#\\s]+)(?::([0-9]+))?(?:[/?#]\\S*)?$",
+                  url, _re.IGNORECASE)
     if not m:
-        return "url must be http(s)://host[/path]"
-    host = m.group(2).lower()
-    if host in ("localhost",) or host.endswith(".local"):
-        return "local hosts are blocked"
-    parts = host.split(".")
-    if len(parts) == 4 and all(p.isdigit() for p in parts):
-        a, b = int(parts[0]), int(parts[1])
-        if a in (0, 10, 127) or (a == 172 and 16 <= b <= 31) or \\
-           (a == 192 and b == 168) or (a == 169 and b == 254):
-            return "private/loopback IPs are blocked"
+        return "url must be https://host[/path] (https only, no credentials)"
+    if m.group(2) and not (1 <= int(m.group(2)) <= 65535):
+        return "url port is invalid"
+    return _host_guard(m.group(1).lower().rstrip("."))
+
+
+def _resolved_public(host, resolver=None):
+    # DNS check: a public name that resolves to a non-global
+    # address is blocked before Chrome ever fetches it. Resolution
+    # failure lets Chrome try (it net-errors honestly); rebinding
+    # between this check and Chrome's own lookup is a labeled
+    # residual, not a silent pass on a static private record.
+    import ipaddress
+    import socket as _socket
+    if not host or _is_ip_form(host):
+        return True
+    resolve = resolver or _socket.getaddrinfo
+    try:
+        infos = resolve(host, 443, proto=_socket.IPPROTO_TCP)
+    except Exception:
+        return True
+    for info in infos or []:
+        try:
+            ip = ipaddress.ip_address(info[4][0])
+        except Exception:
+            continue
+        if not _ip_is_public(ip):
+            return False
+    return True
+
+
+def _normalize_policy_entry(entry):
+    if not isinstance(entry, str):
+        return None
+    host = entry.strip().lower().rstrip(".")
+    if not host or any(ch in host for ch in " /@:?#[]"):
+        return None
+    wildcard = host.startswith("*.")
+    if wildcard:
+        host = host[2:]
+    elif "*" in host:
+        return None
+    if _host_guard(host) is not None:
+        return None
+    if wildcard and _is_ip_form(host):
+        return None
+    return ("*." + host) if wildcard else host
+
+
+def _load_browser_policy(path=None):
+    # Missing/corrupt policy = empty lists = act denied (safe
+    # default). Invalid entries are dropped, never widened.
+    policy = {"act_hosts": [], "sign_in_hosts": []}
+    try:
+        with open(path or BROWSER_POLICY_PATH) as fh:
+            raw = json.load(fh)
+    except Exception:
+        return policy
+    if not isinstance(raw, dict):
+        return policy
+    for key in policy:
+        entries = raw.get(key)
+        if isinstance(entries, list):
+            for entry in entries[:64]:
+                host = _normalize_policy_entry(entry)
+                if host and host not in policy[key]:
+                    policy[key].append(host)
+    return policy
+
+
+def _host_matches(host, entries):
+    # Exact host, or *.suffix matching subdomains only (the bare
+    # suffix itself does not match a wildcard entry).
+    if not host:
+        return False
+    host = host.lower().rstrip(".")
+    for entry in entries or []:
+        if entry.startswith("*."):
+            if host.endswith(entry[1:]) and host != entry[2:]:
+                return True
+        elif host == entry:
+            return True
+    return False
+
+
+def _act_denial(host, verb, policy):
+    # (error_code, plain-words message) or None when the act may
+    # proceed. Sign-in typing is denied even on an allowlisted
+    # host; the human signs in via takeover.
+    if verb not in ("click", "type"):
+        return None
+    if verb == "type" and _host_matches(host, policy.get("sign_in_hosts")):
+        return ("SIGN_IN_HUMAN_ONLY",
+                "sign-in is human-only: typing on " + str(host) +
+                " is blocked for this session. Ask the human to sign "
+                "in themselves (takeover). Do not retry.")
+    if not _host_matches(host, policy.get("act_hosts")):
+        return ("HOST_NOT_ALLOWLISTED",
+                verb + " on " + str(host) + " is not allowlisted for "
+                "this session (reading the page is allowed). Ask the "
+                "human to allowlist this host or do this step "
+                "themselves. Do not retry.")
     return None
+
+
+def _document_http_status(events, since=0):
+    # Last main-document response status captured from CDP Network
+    # events at/after index `since`, or None when CDP gave none.
+    status = None
+    for event in (events or [])[since:]:
+        if not isinstance(event, dict):
+            continue
+        if event.get("method") != "Network.responseReceived":
+            continue
+        params = event.get("params") or {}
+        if params.get("type") != "Document":
+            continue
+        code = (params.get("response") or {}).get("status")
+        if isinstance(code, int):
+            status = code
+    return status
+
+
+def _blank_unsettled(settled, text):
+    # Title-only / blank SPA frames are not a loaded page.
+    return (not settled) and not (text or "").strip()
 
 
 class _CdpWs:
@@ -2623,6 +3000,7 @@ class _CdpWs:
                                   buf.split(b"\\r\\n", 1)[0].decode(errors="replace"))
         self._buf = buf.split(b"\\r\\n\\r\\n", 1)[1]
         self._id = 0
+        self.events = []
 
     def _send(self, payload):
         import struct
@@ -2682,6 +3060,13 @@ class _CdpWs:
                                "params": params or {}}))
         while True:
             msg = json.loads(self._recv_msg())
+            if msg.get("method") == "Network.responseReceived":
+                # HIGH-1: keep document response statuses so a
+                # 4xx/5xx landing is an honest failure. Bounded.
+                self.events.append(msg)
+                if len(self.events) > 200:
+                    del self.events[:-200]
+                continue
             if msg.get("id") == mid:
                 if "error" in msg:
                     raise RuntimeError(method + ": " +
@@ -2795,8 +3180,27 @@ def web_tool(args, action):
     if guard:
         return emit({"ok": False, "action": action, "url": url, "error": guard}, 2)
     verb = args[1] if len(args) > 1 else None
+    if action == "web-open" and verb is not None:
+        # web-open is read-only; acting must go through web-act so
+        # the policy gate below always sees the verb.
+        return emit({"ok": False, "action": action, "error": "web-open takes only a URL; use web-act URL click|type|text to interact"}, 2)
     if action == "web-act" and verb not in ("click", "type", "text"):
         return emit({"ok": False, "action": action, "error": "web-act verb must be click|type|text"}, 2)
+    # HIGH-1 gate, before Chrome launches: click/type need an
+    # allowlisted host; typing on a sign-in host is always denied.
+    # Reading (web-open / text) is open on any public https host.
+    policy = _load_browser_policy()
+    host = _url_host(url)
+    denial = _act_denial(host, verb, policy)
+    if denial:
+        return emit({"ok": False, "action": action, "url": url,
+                     "verb": verb, "host": host,
+                     "error_code": denial[0], "error": denial[1]}, 2)
+    if not _resolved_public(host):
+        return emit({"ok": False, "action": action, "url": url,
+                     "verb": verb, "host": host,
+                     "error_code": "PRIVATE_RESOLUTION",
+                     "error": "host resolves to a non-public address; blocked"}, 2)
     browser = _headless_chrome()
     if not browser:
         return emit({"ok": False, "action": action,
@@ -2844,6 +3248,10 @@ def web_tool(args, action):
                          "error": "CDP endpoint never came up"}, 1)
         cdp = _CdpWs(ws_url)
         cdp.call("Page.enable")
+        try:
+            cdp.call("Network.enable")
+        except Exception:
+            pass  # status then reports null, labeled in the verdict
         nav = cdp.call("Page.navigate", {"url": url})
         # Verify load honestly (battery 2026-12-15): a Chrome error
         # interstitial (NXDOMAIN etc.) has a title and body text but
@@ -2864,14 +3272,50 @@ def web_tool(args, action):
                          "browser": browser, "verb": verb,
                          "error": "page load failed: " + error_code,
                          "error_code": error_code, "title": title}, 1)
+        # Redirect landing must stay public https (HIGH-1): a page
+        # that redirects to http, a private address, or a non-web
+        # scheme is a failure with no text/screenshot evidence.
+        landed_url = page.get("u") or url
+        landed_host = _url_host(landed_url)
+        if _url_guard(landed_url) or not _resolved_public(landed_host):
+            return emit({"ok": False, "action": action, "url": url,
+                         "browser": browser, "verb": verb,
+                         "error_code": "REDIRECT_BLOCKED",
+                         "landed_host": landed_host,
+                         "error": "page redirected to a blocked address; not counted as loaded"}, 1)
+        http_status = _document_http_status(getattr(cdp, "events", []))
+        if http_status is not None and http_status >= 400:
+            return emit({"ok": False, "action": action, "url": url,
+                         "browser": browser, "verb": verb,
+                         "error_code": "HTTP_ERROR",
+                         "http_status": http_status, "title": title,
+                         "error": "page returned HTTP %d; not counted as loaded" % http_status}, 1)
         if not (title or text.strip()):
             return emit({"ok": False, "action": action, "url": url,
                          "browser": browser,
                          "error": "page did not load (no title/text)"}, 1)
+        if _blank_unsettled(settled, text):
+            return emit({"ok": False, "action": action, "url": url,
+                         "browser": browser, "verb": verb,
+                         "error_code": "BLANK_UNSETTLED",
+                         "settled": False, "title": title,
+                         "http_status": http_status,
+                         "error": "page did not settle and has no body text (blank or title-only); not counted as loaded"}, 1)
         acted = None
+        type_verified = None
         if verb in ("click", "type"):
             if len(args) < 3:
                 return emit({"ok": False, "action": action, "verb": verb, "error": "selector required"}, 2)
+            # The gate binds the LANDED host, not just the requested
+            # one: an allowlisted page redirecting to a sign-in or
+            # unlisted host must not become a typing/clicking lane.
+            denial = _act_denial(landed_host, verb, policy)
+            if denial:
+                return emit({"ok": False, "action": action, "url": url,
+                             "browser": browser, "verb": verb,
+                             "host": landed_host,
+                             "error_code": denial[0],
+                             "error": denial[1]}, 2)
             selector = args[2]
             if verb == "click":
                 expr = ("(()=>{const el=document.querySelector(%s);"
@@ -2880,13 +3324,21 @@ def web_tool(args, action):
                         % json.dumps(selector))
             else:
                 value = " ".join(args[3:])
+                # Readback is verified IN the page: the field value
+                # itself never returns to the CLI, is never logged
+                # or emitted — only whether it contains the typed
+                # text (HIGH-1 false-success fix).
                 expr = ("(()=>{const el=document.querySelector(%s);"
                         "if(!el)return 'NOT_FOUND';el.focus();"
-                        "el.value=%s;"
+                        "const want=%s;"
+                        "if(el.value!==undefined){el.value=want;}"
+                        "else{el.textContent=want;}"
                         "el.dispatchEvent(new Event('input',{bubbles:true}));"
                         "el.dispatchEvent(new Event('change',{bubbles:true}));"
-                        "return 'TYPED';})()"
+                        "const got=(el.value!==undefined?String(el.value):(el.innerText||el.textContent||''));"
+                        "return got.includes(want)?'TYPED_VERIFIED':'TYPED_UNVERIFIED';})()"
                         % (json.dumps(selector), json.dumps(value)))
+            events_since = len(getattr(cdp, "events", []))
             res = cdp.call("Runtime.evaluate",
                            {"expression": expr, "returnByValue": True})
             acted = (res.get("result") or {}).get("value")
@@ -2894,6 +3346,14 @@ def web_tool(args, action):
                 return emit({"ok": False, "action": action, "url": url,
                              "browser": browser, "verb": verb,
                              "error": "selector not found: " + selector}, 1)
+            if verb == "type":
+                type_verified = acted == "TYPED_VERIFIED"
+                if not type_verified:
+                    return emit({"ok": False, "action": action, "url": url,
+                                 "browser": browser, "verb": verb,
+                                 "error_code": "TYPE_UNVERIFIED",
+                                 "type_verified": False,
+                                 "error": "typed text did not land in the field (readback mismatch); not counted as typed"}, 1)
             # The action may navigate (possibly to an error page) or
             # re-render an SPA: settle again before evidence, and a
             # net-error landing is an honest failure, not a success.
@@ -2904,6 +3364,34 @@ def web_tool(args, action):
                              "browser": browser, "verb": verb,
                              "error": "page load failed after " + verb + ": " + error_code,
                              "error_code": error_code}, 1)
+            landed_url = page.get("u") or url
+            if _url_guard(landed_url) or not _resolved_public(
+                    _url_host(landed_url)):
+                return emit({"ok": False, "action": action, "url": url,
+                             "browser": browser, "verb": verb,
+                             "acted": acted,
+                             "error_code": "REDIRECT_BLOCKED",
+                             "landed_host": _url_host(landed_url),
+                             "error": verb + " landed on a blocked address; not counted as success"}, 1)
+            act_status = _document_http_status(
+                getattr(cdp, "events", []), since=events_since)
+            if act_status is not None:
+                http_status = act_status
+            if http_status is not None and http_status >= 400 and \
+                    act_status is not None:
+                return emit({"ok": False, "action": action, "url": url,
+                             "browser": browser, "verb": verb,
+                             "acted": acted,
+                             "error_code": "HTTP_ERROR",
+                             "http_status": http_status,
+                             "error": verb + " landed on HTTP %d; not counted as success" % http_status}, 1)
+            if _blank_unsettled(settled, page.get("x", "")):
+                return emit({"ok": False, "action": action, "url": url,
+                             "browser": browser, "verb": verb,
+                             "acted": acted, "settled": False,
+                             "error_code": "BLANK_UNSETTLED",
+                             "http_status": http_status,
+                             "error": verb + " ran but the landing page is blank/unsettled; not counted as success"}, 1)
             title, text = page.get("t", title), page.get("x", text)
             url = page.get("u", url)
         elif verb == "text" and len(args) > 2:
@@ -2931,9 +3419,10 @@ def web_tool(args, action):
             fh.write(raw)
         return emit({"ok": True, "action": action, "url": url,
                      "browser": browser, "headless": True,
-                     "settled": settled,
+                     "settled": settled, "http_status": http_status,
                      "title": title, "text_excerpt": text.strip()[:2000],
                      "verb": verb, "acted": acted,
+                     "type_verified": type_verified,
                      "screenshot": shot_path, "screenshot_bytes": len(raw),
                      "profile_dir": HEADLESS_PROFILE_DIR,
                      "next": "Read the screenshot PNG to see the page."})
@@ -3709,6 +4198,8 @@ _session_semaphore = asyncio.Semaphore(MAX_CONCURRENT_SESSIONS)
 class SessionCreateRequest(BaseModel):
     provider: str | None = None
     model: str | None = None
+    # HIGH-1: {act_hosts, sign_in_hosts}; omitted = act denied.
+    browser_policy: BrowserPolicyIn | None = None
 
 
 class SessionAttachmentIn(BaseModel):
@@ -3869,6 +4360,9 @@ def _ingest_runner_event(session, event):
                 "elapsed_ms": elapsed_ms,
                 "ok": bool(ok),
             }
+            denial = (cli or {}).get("error_code")
+            if denial in ("HOST_NOT_ALLOWLISTED", "SIGN_IN_HUMAN_ONLY"):
+                browser_audit["denied"] = denial
             if ok and not replaying:
                 try:
                     marker = _capture_headless_screenshot(
@@ -4136,6 +4630,7 @@ async def _resume_session(session):
         raise
     session["_desktop"] = desktop
     session["_active_started_at"] = time.time()
+    await asyncio.to_thread(_refresh_sandbox_browser_gate, session)
     try:
         session["stream_url"] = await asyncio.to_thread(_start_stream, desktop)
     except Exception:
@@ -4158,6 +4653,34 @@ async def _resume_session(session):
     else:
         await asyncio.to_thread(_sync_session_events, session)
     session["_sync_task"] = asyncio.create_task(_session_sync_loop(session))
+
+
+def _refresh_sandbox_browser_gate(session):
+    """HIGH-1: rewrite the computer CLI + browser policy into a
+    resumed/recovered sandbox, so a session created before this
+    fix does not keep the old ungated CLI. The policy is restored
+    from the registry descriptor when the record does not carry
+    one; a pre-fix sandbox has neither, which correctly lands on
+    the safe default (act denied). Best effort with a log line —
+    a failed refresh must not block resume, but it is never
+    silent."""
+    desktop = session.get("_desktop")
+    if desktop is None:
+        return
+    try:
+        try:
+            raw = desktop.files.read(SESSION_REGISTRY_PATH)
+            descriptor = json.loads(raw) if isinstance(raw, str) else {}
+            if isinstance(descriptor, dict) and "browser_policy" in descriptor:
+                session["_browser_policy"] = _normalize_browser_policy(
+                    descriptor.get("browser_policy"))
+        except Exception:
+            pass
+        desktop.files.write(COMPUTER_CLI_PATH, COMPUTER_CLI_PY)
+        _write_browser_policy(desktop, session.get("_browser_policy"))
+    except Exception as exc:
+        print(f"[sessions] browser gate refresh failed "
+              f"{session.get('id')}: {exc}", flush=True)
 
 
 def _restore_inbox_seq(session):
@@ -4245,6 +4768,7 @@ def _recovered_session_record(session_id, sandbox_id, metadata, status):
         "_work_sweep_since": now,
         "_work_sweep_seen": {},
         "_artifact_counter": 0,
+        "_browser_policy": {"act_hosts": [], "sign_in_hosts": []},
         "_recovered": True,
         "_replaying": False,
     }
@@ -4333,8 +4857,15 @@ async def _recover_sessions():
                         descriptor.get("effective_model") or session["effective_model"]
                     )
                     session["provider_notice"] = descriptor.get("provider_notice")
+                    try:
+                        session["_browser_policy"] = (
+                            _normalize_browser_policy(
+                                descriptor.get("browser_policy")))
+                    except ValueError:
+                        pass  # keep safe default; sandbox file governs CLI
             except Exception:
                 pass
+            await asyncio.to_thread(_refresh_sandbox_browser_gate, session)
             session["_replaying"] = True
             try:
                 await asyncio.to_thread(_sync_session_events, session)
@@ -4529,6 +5060,11 @@ async def _setup_session(session):
         await asyncio.to_thread(
             desktop.files.write, COMPUTER_CLI_PATH, COMPUTER_CLI_PY
         )
+        # HIGH-1: browser policy into the sandbox before the agent
+        # starts; the CLI enforces it on every web-act click/type.
+        await asyncio.to_thread(
+            _write_browser_policy, desktop, session.get("_browser_policy")
+        )
         if session.get("_runtime"):
             # A runtime session's agent operates Archetype through the
             # bridge CLI; write it into the working directory before
@@ -4548,6 +5084,7 @@ async def _setup_session(session):
                     "model": session["model"],
                     "effective_model": session["effective_model"],
                     "provider_notice": session.get("provider_notice"),
+                    "browser_policy": session.get("_browser_policy"),
                     "created_at": session["created_at"],
                     "runtime": {
                         "app_url": runtime.get("app_url"),
@@ -4643,10 +5180,12 @@ def _session_start_response(session):
         "model": session["model"],
         "provider_notice": session.get("provider_notice"),
         "effective_model": session["effective_model"],
+        "browser_policy": session.get("_browser_policy"),
     }
 
 
-async def _create_v3_session(provider, model, runtime=None):
+async def _create_v3_session(provider, model, runtime=None,
+                             browser_policy=None):
     """Creates and registers a v3 session and kicks off its setup.
 
     `runtime` (Agentic Runtime V1) binds the session to one Archetype
@@ -4711,6 +5250,8 @@ async def _create_v3_session(provider, model, runtime=None):
         "_work_sweep_since": time.time(),  # Build A: workdir sweep watermark (see the block comment)
         "_work_sweep_seen": {},  # Build A: swept path -> mtime last announced
         "_artifact_counter": 0,  # Build A: next artifact cache key
+        # HIGH-1: normalized at the endpoint; None here = safe default.
+        "_browser_policy": _normalize_browser_policy(browser_policy),
     }
     try:
         desktop = await asyncio.to_thread(
@@ -4760,9 +5301,11 @@ async def create_session(
     payload: SessionCreateRequest, x_app_secret: str | None = Header(default=None)
 ):
     check_app_secret(x_app_secret)
+    browser_policy = _browser_policy_or_400(payload.browser_policy)
     provider = (payload.provider or "anthropic").lower()
     _check_session_prereqs(provider)
-    session = await _create_v3_session(provider, payload.model)
+    session = await _create_v3_session(
+        provider, payload.model, browser_policy=browser_policy)
     return _session_start_response(session)
 
 
@@ -4777,6 +5320,8 @@ class RuntimeSessionRequest(BaseModel):
     context: str | None = None
     objectives: str | None = None
     resume_state: str | None = None
+    # HIGH-1: {act_hosts, sign_in_hosts}; omitted = act denied.
+    browser_policy: BrowserPolicyIn | None = None
 
 
 def _compose_runtime_brief(payload):
@@ -4916,7 +5461,10 @@ async def create_runtime_session(
         "organization_id": organization_id,
         "agent_id": (payload.agent_id or "").strip() or None,
     }
-    session = await _create_v3_session(provider, payload.model, runtime=runtime)
+    browser_policy = _browser_policy_or_400(payload.browser_policy)
+    session = await _create_v3_session(
+        provider, payload.model, runtime=runtime,
+        browser_policy=browser_policy)
     brief = _compose_runtime_brief(payload)
     _session_append_event(session, {"kind": "user_message", "text": brief})
     await _deliver_session_inbox(session, {"type": "user_message", "text": brief})
@@ -5106,6 +5654,7 @@ async def session_end(
         "effective_model": session["effective_model"],
         "totals": session["totals"],
         "active_seconds": _session_active_seconds(session),
+        "browser_policy": session.get("_browser_policy"),
         **_browser_usage(session),
     }
 
@@ -5263,6 +5812,7 @@ async def session_status(
         "pending_question": session["pending_question"],
         "totals": session["totals"],
         "active_seconds": _session_active_seconds(session),
+        "browser_policy": session.get("_browser_policy"),
         **_browser_usage(session),
         "error": session["error"],
     }
