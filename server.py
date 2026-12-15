@@ -33,6 +33,9 @@ Endpoints:
                                   never a provider key or sandbox credential.
   POST /api/session/{id}/message -> send one user turn (resumes if paused).
   POST /api/session/{id}/answer  -> answer a question Claude asked.
+  POST /api/session/{id}/takeover -> record a human desktop takeover
+                                  start/end as a stream event (Watch
+                                  attribution; record + label only).
   POST /api/session/{id}/end     -> end the conversation, kill the sandbox.
   GET  /api/session/{id}?since=N -> poll status + new thread events.
   GET  /api/session/{id}/screenshot/{seq} -> one step screenshot's bytes
@@ -1561,7 +1564,14 @@ SESSION_SYNC_INTERVAL = 1.5  # seconds between events.jsonl polls
 #
 # Capture happens when the action's tool_result is ingested — the
 # screen AFTER the action, which is the evidence that matters — via
-# the desktop SDK's screenshot(). The event gains a small marker
+# the desktop SDK's screenshot(). Headless web-open/web-act actions
+# are the exception (Leg 2, 2026-12-15): their evidence is the PNG
+# the CLI filed under SHOT_DIR, read back from the sandbox and
+# labeled source:"headless" with the host. A desktop frame must
+# NEVER stand in for a headless page — if the CLI JSON or its PNG
+# cannot be read, the step carries no screenshot at all. Desktop
+# GUI actions keep the desktop capture, labeled source:"desktop".
+# The event gains a small marker
 # ({state: "captured", width/height of the stored image, and the
 # coordinate space the action's coordinates refer to}); the bytes
 # stay server-side in a bounded per-session cache and the app
@@ -1590,6 +1600,113 @@ def _is_computer_action(name, inp):
             lowered = command.lower()
             return any(pattern in lowered for pattern in _DESKTOP_COMMAND_PATTERNS)
     return False
+
+
+# --- Headless browser evidence, audit, cost (Leg 2, 2026-12-15) -------------
+# The CLI files headless screenshots under <work>/session/screenshots
+# (its SHOT_DIR); server-side that is SESSION_DIR + "/screenshots".
+HEADLESS_SHOT_DIR = SESSION_DIR + "/screenshots"
+_WEB_ACTIONS = ("web-open", "web-act")
+_WEB_VERBS = ("click", "type", "text")
+_HOST_RE = re.compile(r"^https?://([^/@:?#\s]+)", re.IGNORECASE)
+_HOSTNAME_RE = re.compile(r"^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$")
+
+
+def _host_from_url(url):
+    """Hostname only from a URL — never path, query, or credentials.
+    Audit and marker records carry the host and nothing more."""
+    if not isinstance(url, str):
+        return None
+    match = _HOST_RE.match(url.strip())
+    if not match:
+        return None
+    host = match.group(1).lower().rstrip(".")[:253]
+    return host if _HOSTNAME_RE.match(host) else None
+
+
+def _web_action_from_command(command):
+    """Recognize a headless browser call in a Bash command:
+    `archetype-computer.py web-open URL` /
+    `archetype-computer.py web-act URL click|type|text ...`.
+    Returns {action, verb, host} — deliberately NOT the URL, the
+    selector, or any typed text, so nothing sensitive is retained
+    in the pending record — or None for any other command."""
+    if not isinstance(command, str) or "archetype-computer" not in command:
+        return None
+    try:
+        tokens = shlex.split(command)
+    except ValueError:
+        tokens = command.split()
+    for index, token in enumerate(tokens[:-1]):
+        base = token.rstrip(";").rsplit("/", 1)[-1]
+        if base not in ("archetype-computer.py", "archetype-computer"):
+            continue
+        action = tokens[index + 1]
+        if action not in _WEB_ACTIONS:
+            return None
+        url = tokens[index + 2] if len(tokens) > index + 2 else ""
+        verb = "open"
+        if action == "web-act":
+            candidate = tokens[index + 3] if len(tokens) > index + 3 else ""
+            verb = candidate if candidate in _WEB_VERBS else "act"
+        return {"action": action, "verb": verb, "host": _host_from_url(url)}
+    return None
+
+
+def _web_action_from_tool(name, inp):
+    if name == "Bash" and isinstance(inp, dict):
+        return _web_action_from_command(inp.get("command"))
+    return None
+
+
+def _parse_cli_json(content):
+    """The computer CLI's JSON verdict from a tool_result's content.
+    The runner flattens results to text; the CLI prints one JSON
+    object, possibly among other stdout lines. Returns the dict or
+    None — a missing verdict is treated as unverified, never ok."""
+    if isinstance(content, dict):
+        return content
+    if isinstance(content, list):
+        parts = [
+            str(block.get("text") or "")
+            for block in content
+            if isinstance(block, dict) and block.get("type") == "text"
+        ]
+        content = "\n".join(parts)
+    if not isinstance(content, str) or "{" not in content:
+        return None
+    candidates = [content.strip()]
+    candidates.extend(
+        line.strip() for line in reversed(content.splitlines()) if "{" in line
+    )
+    for candidate in candidates:
+        try:
+            parsed = json.loads(candidate)
+        except (ValueError, TypeError):
+            continue
+        if isinstance(parsed, dict) and (
+            parsed.get("action") in _WEB_ACTIONS or "screenshot" in parsed
+        ):
+            return parsed
+    return None
+
+
+def _bounded_elapsed_ms(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return max(0, min(600000, int(round(value))))
+
+
+def _browser_usage(session):
+    """Headless-browser usage for status/end payloads. browser_seconds
+    is a labeled SUBSET of active_seconds (the headless Chrome runs
+    inside the same already-metered desktop sandbox) — the app
+    stamps it on the existing computer-final usage row; it is never
+    a second priced row, or the same seconds would bill twice."""
+    return {
+        "browser_seconds": round(float(session.get("_browser_seconds") or 0.0), 3),
+        "browser_actions": int(session.get("_browser_actions") or 0),
+    }
 
 
 def _prepare_screenshot(raw):
@@ -1654,11 +1771,59 @@ def _capture_step_screenshot(session, seq):
         shots.pop(next(iter(shots)), None)  # evict the oldest capture
     return {
         "state": "captured",
+        "source": "desktop",
         "width": stored_w,
         "height": stored_h,
         "space_width": space_w,
         "space_height": space_h,
     }
+
+
+def _capture_headless_screenshot(session, seq, cli, fallback_host=None):
+    """Cache the headless PNG the CLI filed for one web-open/web-act
+    result, labeled source:"headless" with the host. Returns the
+    marker or None. There is NO desktop fallback: a failed CLI
+    verdict, a path outside SHOT_DIR, or an unreadable/non-PNG file
+    means the step honestly carries no screenshot — a desktop frame
+    labeled as the headless page would be false evidence."""
+    if not isinstance(cli, dict) or cli.get("ok") is not True:
+        return None
+    path = cli.get("screenshot")
+    if not isinstance(path, str) or not path:
+        return None
+    normalized = posixpath.normpath(path)
+    if not normalized.startswith(HEADLESS_SHOT_DIR + "/") or not normalized.endswith(".png"):
+        return None
+    desktop = session.get("_desktop")
+    if desktop is None or session.get("status") in ("paused", "ended", "error"):
+        return None
+    try:
+        raw = _read_sandbox_file(desktop, normalized)
+    except Exception as exc:
+        print(f"[session] headless screenshot read failed: {exc}")
+        return None
+    if not raw or raw[:8] != b"\x89PNG\r\n\x1a\n":
+        return None
+    prepared = _prepare_screenshot(raw)
+    if prepared is None:
+        return None
+    data, media_type, stored_w, stored_h, space_w, space_h = prepared
+    shots = session.setdefault("_screenshots", {})
+    shots[seq] = {"data": data, "media_type": media_type}
+    while len(shots) > SCREENSHOT_MAX_PER_SESSION:
+        shots.pop(next(iter(shots)), None)  # evict the oldest capture
+    marker = {
+        "state": "captured",
+        "source": "headless",
+        "width": stored_w,
+        "height": stored_h,
+        "space_width": space_w,
+        "space_height": space_h,
+    }
+    host = _host_from_url(cli.get("url")) or fallback_host
+    if host:
+        marker["host"] = host
+    return marker
 
 # --- Session artifacts (Testing & Training Program, Build A) ----------------
 # Files an agent creates in its sandbox used to die with the sandbox:
@@ -2165,7 +2330,17 @@ def browser_argv(browser, url):
     return [browser, url]
 
 
+_WEB_STARTED_AT = None
+
+
 def emit(payload, code=0):
+    # Headless web verdicts carry elapsed_ms so the server can meter
+    # browser_seconds (a subset of computer active_seconds) and audit
+    # host+verb+elapsed without trusting wall-clock guesses.
+    if (_WEB_STARTED_AT is not None and isinstance(payload, dict)
+            and payload.get("action") in ("web-open", "web-act")):
+        payload = dict(payload)
+        payload["elapsed_ms"] = int(round((time.time() - _WEB_STARTED_AT) * 1000))
     print(json.dumps(payload))
     return code
 
@@ -2418,17 +2593,19 @@ def _headless_chrome():
 
 def web_tool(args, action):
     """web-open URL | web-act URL click SELECTOR | web-act URL type SELECTOR TEXT | web-act URL text [SELECTOR]"""
+    global _WEB_STARTED_AT
+    _WEB_STARTED_AT = time.time()
     import socket
     import urllib.request
     if not args:
-        return emit({"ok": False, "error": "usage: %s URL [click SELECTOR|type SELECTOR TEXT|text [SELECTOR]]" % action}, 2)
+        return emit({"ok": False, "action": action, "error": "usage: %s URL [click SELECTOR|type SELECTOR TEXT|text [SELECTOR]]" % action}, 2)
     url = args[0]
     guard = _url_guard(url)
     if guard:
         return emit({"ok": False, "action": action, "url": url, "error": guard}, 2)
     verb = args[1] if len(args) > 1 else None
     if action == "web-act" and verb not in ("click", "type", "text"):
-        return emit({"ok": False, "error": "web-act verb must be click|type|text"}, 2)
+        return emit({"ok": False, "action": action, "error": "web-act verb must be click|type|text"}, 2)
     browser = _headless_chrome()
     if not browser:
         return emit({"ok": False, "action": action,
@@ -2499,7 +2676,7 @@ def web_tool(args, action):
         acted = None
         if verb in ("click", "type"):
             if len(args) < 3:
-                return emit({"ok": False, "error": "selector required"}, 2)
+                return emit({"ok": False, "action": action, "verb": verb, "error": "selector required"}, 2)
             selector = args[2]
             if verb == "click":
                 expr = ("(()=>{const el=document.querySelector(%s);"
@@ -3361,6 +3538,11 @@ class SessionHarvestRequest(BaseModel):
     path: str
 
 
+class SessionTakeoverRequest(BaseModel):
+    # "start" when the human takes the desktop, "end" on hand-back.
+    phase: str
+
+
 def _session_append_event(session, event):
     with session["_lock"]:
         session["events"].append(event)
@@ -3435,20 +3617,78 @@ def _ingest_runner_event(session, event):
     # occupy. The capture runs BEFORE the append so a slow or failed
     # screenshot can never lose the event itself — and it is wrapped
     # so it can never raise into ingestion.
-    if not replaying and kind == "tool" and _is_computer_action(event.get("name"), event.get("input")):
+    # Headless web-open/web-act (Leg 2): armed separately in
+    # _web_pending with host+verb only (never the URL, selector, or
+    # typed text). Their result's evidence is the CLI-filed PNG —
+    # never a desktop capture. The result also feeds the browser
+    # audit event + browser_seconds/browser_actions aggregates.
+    # Web arming runs during replay too, so a restart rebuilds the
+    # aggregates and re-emits audit events at the same stream
+    # positions (seq stability); only the screenshot read is skipped
+    # on replay, exactly like desktop captures.
+    browser_audit = None
+    if kind == "tool":
         tool_id = event.get("id")
-        if isinstance(tool_id, str) and tool_id:
-            session.setdefault("_shot_pending", {})[tool_id] = True
+        web = _web_action_from_tool(event.get("name"), event.get("input"))
+        if web is not None and isinstance(tool_id, str) and tool_id:
+            web["armed_at"] = time.time()
+            session.setdefault("_web_pending", {})[tool_id] = web
+        elif not replaying and _is_computer_action(event.get("name"), event.get("input")):
+            if isinstance(tool_id, str) and tool_id:
+                session.setdefault("_shot_pending", {})[tool_id] = True
     elif kind == "tool_result":
-        pending = session.get("_shot_pending") or {}
         tool_id = event.get("tool_use_id")
-        if isinstance(tool_id, str) and tool_id and pending.pop(tool_id, None):
-            try:
-                marker = _capture_step_screenshot(session, len(session["events"]))
-            except Exception:
-                marker = None
-            if marker:
-                event["screenshot"] = marker
+        web_pending = session.get("_web_pending") or {}
+        web = web_pending.pop(tool_id, None) if isinstance(tool_id, str) else None
+        if web is not None:
+            cli = _parse_cli_json(event.get("content"))
+            ok = isinstance(cli, dict) and cli.get("ok") is True and not event.get("is_error")
+            elapsed_ms = _bounded_elapsed_ms((cli or {}).get("elapsed_ms"))
+            if elapsed_ms is None and not replaying:
+                elapsed_ms = _bounded_elapsed_ms(
+                    (time.time() - float(web.get("armed_at") or time.time())) * 1000
+                )
+            host = _host_from_url((cli or {}).get("url")) or web.get("host")
+            verb = (cli or {}).get("verb")
+            if verb not in _WEB_VERBS:
+                verb = web.get("verb") or "act"
+            # Cost: a labeled subset of active_seconds, accumulated
+            # here and emitted on status/end for the app to stamp on
+            # the existing computer-final row (never priced twice).
+            session["_browser_actions"] = int(session.get("_browser_actions") or 0) + 1
+            if elapsed_ms is not None:
+                session["_browser_seconds"] = (
+                    float(session.get("_browser_seconds") or 0.0) + elapsed_ms / 1000.0
+                )
+            # Audit: host + verb + elapsed only. Never the URL (its
+            # query may carry tokens), never typed text/passwords,
+            # never page content.
+            browser_audit = {
+                "kind": "browser_audit",
+                "host": host,
+                "verb": verb,
+                "elapsed_ms": elapsed_ms,
+                "ok": bool(ok),
+            }
+            if ok and not replaying:
+                try:
+                    marker = _capture_headless_screenshot(
+                        session, len(session["events"]), cli, fallback_host=host
+                    )
+                except Exception:
+                    marker = None
+                if marker:
+                    event["screenshot"] = marker
+            # No marker on any failure — and no desktop fallback.
+        else:
+            pending = session.get("_shot_pending") or {}
+            if isinstance(tool_id, str) and tool_id and pending.pop(tool_id, None):
+                try:
+                    marker = _capture_step_screenshot(session, len(session["events"]))
+                except Exception:
+                    marker = None
+                if marker:
+                    event["screenshot"] = marker
     # Session artifacts (Build A): a file-producing tool call's path
     # joins this turn's write list, and every workdir path the
     # turn's prose or a tool's input text points at joins its
@@ -3492,6 +3732,10 @@ def _ingest_runner_event(session, event):
             event["cost_usd"] = _repriced
             event["cost_basis"] = _basis
     _session_append_event(session, event)
+    if browser_audit is not None:
+        # Natural next seq after the tool_result it audits; the
+        # bridge persists it like any stream event.
+        _session_append_event(session, browser_audit)
     if kind == "ready":
         if session["status"] == "starting":
             has_open_turn = any(
@@ -3792,6 +4036,10 @@ def _recovered_session_record(session_id, sandbox_id, metadata, status):
         "_slot_released": True,
         "_screenshots": {},
         "_shot_pending": {},
+        "_web_pending": {},  # Leg 2: tool_use_id -> {action, verb, host, armed_at}
+        "_browser_seconds": 0.0,  # Leg 2: headless subset of active_seconds
+        "_browser_actions": 0,
+        "_takeover_open": False,
         "_artifacts": {},
         "_turn_writes": [],
         "_turn_refs": [],
@@ -4254,6 +4502,10 @@ async def _create_v3_session(provider, model, runtime=None):
         "_slot_released": False,
         "_screenshots": {},  # Build 4: event seq -> captured step image bytes
         "_shot_pending": {},  # Build 4: tool_use_id -> capture armed for its result
+        "_web_pending": {},  # Leg 2: tool_use_id -> {action, verb, host, armed_at}
+        "_browser_seconds": 0.0,  # Leg 2: headless subset of active_seconds, never priced twice
+        "_browser_actions": 0,
+        "_takeover_open": False,  # Leg 2: human desktop takeover interval open
         "_artifacts": {},  # Build A: artifact key -> harvested file awaiting pickup (bytes, or a path reference for a large file)
         "_turn_writes": [],  # Build A: file-producing tool paths seen in the current turn
         "_turn_refs": [],  # Build A: workdir paths the current turn's prose / tool inputs point at
@@ -4568,6 +4820,65 @@ async def session_answer(
     return {"ok": True, "session_id": session["id"], "status": session["status"]}
 
 
+@app.post("/api/session/{session_id}/takeover")
+async def session_takeover(
+    session_id: str,
+    payload: SessionTakeoverRequest,
+    x_app_secret: str | None = Header(default=None),
+):
+    """Record a human desktop takeover interval (Leg 2). VNC input is
+    invisible to the runner stream, so without this the Watch step
+    log cannot attribute who was driving. Appends
+    {kind:"takeover", actor:"human", phase:"start"|"end", at,
+    started_at|ended_at} at the natural next seq; the bridge
+    persists it like any event, so stored replay keeps the interval.
+    Record + label only: this does not pause the agent (that
+    semantics change is Desmond's call). Duplicate start/end calls
+    (optimistic UI retries) are acknowledged without a second event.
+    """
+    check_app_secret(x_app_secret)
+    session = _get_session_or_404(session_id)
+    phase = (payload.phase or "").strip().lower()
+    if phase in ("started", "begin"):
+        phase = "start"
+    elif phase in ("ended", "stop", "finish"):
+        phase = "end"
+    if phase not in ("start", "end"):
+        raise HTTPException(status_code=400, detail="phase must be start or end")
+    if phase == "start" and session["status"] in ("ended", "error"):
+        raise HTTPException(
+            status_code=409, detail=f"session is {session['status']}"
+        )
+    is_open = bool(session.get("_takeover_open"))
+    if (phase == "start" and is_open) or (phase == "end" and not is_open):
+        return {
+            "ok": True,
+            "session_id": session["id"],
+            "phase": phase,
+            "duplicate": True,
+            "status": session["status"],
+        }
+    now = time.time()
+    event = {"kind": "takeover", "actor": "human", "phase": phase, "at": now}
+    event["started_at" if phase == "start" else "ended_at"] = now
+    _session_append_event(session, event)
+    session["_takeover_open"] = phase == "start"
+    session["last_activity_at"] = now
+    if phase == "start":
+        # The human is driving the desktop; the idle pause must not
+        # freeze the sandbox under them.
+        _cancel_session_timer(session, "_pause_timer")
+    elif session["status"] == "waiting":
+        _schedule_session_pause(session)
+    return {
+        "ok": True,
+        "session_id": session["id"],
+        "phase": phase,
+        "seq": len(session["events"]) - 1,
+        "status": session["status"],
+    }
+
+
 @app.post("/api/session/{session_id}/end")
 async def session_end(
     session_id: str, x_app_secret: str | None = Header(default=None)
@@ -4584,6 +4895,7 @@ async def session_end(
             "effective_model": session["effective_model"],
             "totals": session["totals"],
             "active_seconds": _session_active_seconds(session),
+            **_browser_usage(session),
         }
     await asyncio.to_thread(_terminate_session, session)
     return {
@@ -4595,6 +4907,7 @@ async def session_end(
         "effective_model": session["effective_model"],
         "totals": session["totals"],
         "active_seconds": _session_active_seconds(session),
+        **_browser_usage(session),
     }
 
 
@@ -4751,6 +5064,7 @@ async def session_status(
         "pending_question": session["pending_question"],
         "totals": session["totals"],
         "active_seconds": _session_active_seconds(session),
+        **_browser_usage(session),
         "error": session["error"],
     }
 

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Stub test for sandbox-computer-v3 browser launch (COMPUTER_CLI_PY).
+"""Stub tests for the sandbox browser: v3/v4 CLI launch + Leg 2 server
+side (headless evidence marker, browser audit/cost, takeover route).
 
 Proves, with fake browser binaries on PATH:
   1. google-chrome-stable (the stock E2B desktop binary name) is found
@@ -94,8 +95,212 @@ def main():
                 "http://localhost:8080/"):
         code, out = run_cli(cli_path, env, "web-open", bad)
         assert code == 2 and out["ok"] is False, (bad, out)
+        # Leg 2: every web verdict carries elapsed_ms for metering/audit.
+        assert isinstance(out.get("elapsed_ms"), int) and out["elapsed_ms"] >= 0, out
     print("case4 ok: web-open URL guard blocks private/file/dash schemes")
+    leg2_server_tests()
     print("ALL BROWSER CLI TESTS PASS")
+
+
+# --- Leg 2 server side (2026-12-15): headless evidence, audit, cost, takeover
+import base64 as _b64
+import threading as _threading
+
+_PNG_1PX = _b64.b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+)
+_SHOT = "/home/user/work/session/screenshots/web-123.png"
+
+
+class _Leg2Files:
+    def __init__(self, blobs):
+        self.blobs = blobs
+        self.reads = []
+
+    def read(self, path, format="text"):
+        self.reads.append(path)
+        return self.blobs[path]  # KeyError = SDK read failure
+
+
+class _Leg2Desktop:
+    def __init__(self, blobs=None):
+        self.files = _Leg2Files(blobs or {})
+        self.shots = 0
+        self.killed = False
+
+    def screenshot(self):
+        self.shots += 1
+        return _PNG_1PX
+
+    def kill(self):
+        self.killed = True
+
+
+def _leg2_session(desktop, session_id="leg2-test-session"):
+    return {
+        "id": session_id, "status": "working", "events": [],
+        "provider": "anthropic", "model": None, "effective_model": None,
+        "sandbox_id": "sb-leg2", "stream_url": None,
+        "pending_question": None,
+        "totals": {"turns": 0, "cost_usd": 0.0, "cost_reported": False},
+        "error": None, "_desktop": desktop, "_lock": _threading.Lock(),
+        "_screenshots": {}, "_shot_pending": {}, "_slot_released": True,
+    }
+
+
+def _web_pair(session, tool_id, command, cli_content, is_error=False):
+    server._ingest_runner_event(session, {
+        "kind": "tool", "id": tool_id, "name": "Bash",
+        "input": {"command": command}, "summary": "web"})
+    result = {"kind": "tool_result", "tool_use_id": tool_id,
+              "is_error": is_error, "content": cli_content}
+    server._ingest_runner_event(session, result)
+    return result
+
+
+def leg2_server_tests():
+    # 1. web-open ok -> headless PNG marker + host, desktop never captured,
+    #    audit event host+verb+elapsed only, cost subset accumulated.
+    desktop = _Leg2Desktop({_SHOT: _PNG_1PX})
+    session = _leg2_session(desktop)
+    result = _web_pair(
+        session, "w1",
+        "python3 archetype-computer.py web-open https://example.com/",
+        json.dumps({"ok": True, "action": "web-open",
+                    "url": "https://example.com/", "verb": None,
+                    "elapsed_ms": 2500, "screenshot": _SHOT}))
+    marker = result.get("screenshot") or {}
+    assert marker.get("source") == "headless" and marker.get("host") == "example.com", marker
+    assert list(session["_screenshots"].keys()) == [1], session["_screenshots"]
+    assert desktop.shots == 0, "desktop must not stand in for headless page"
+    audit = session["events"][2]
+    assert audit == {"kind": "browser_audit", "host": "example.com",
+                     "verb": "open", "elapsed_ms": 2500, "ok": True}, audit
+    assert server._browser_usage(session) == {
+        "browser_seconds": 2.5, "browser_actions": 1}
+    print("leg2 case1 ok: headless marker/host, audit, browser subset")
+
+    # 2. web-act type: query string + typed text never reach audit/marker.
+    desktop = _Leg2Desktop({_SHOT: _PNG_1PX})
+    session = _leg2_session(desktop)
+    result = _web_pair(
+        session, "w2",
+        'python3 archetype-computer.py web-act '
+        '"https://Example.com/login?token=SECRETQ" type "#pw" hunter2secret',
+        json.dumps({"ok": True, "action": "web-act",
+                    "url": "https://example.com/login?token=SECRETQ",
+                    "verb": "type", "elapsed_ms": 1000, "screenshot": _SHOT}))
+    audit = session["events"][2]
+    assert audit["verb"] == "type" and audit["host"] == "example.com", audit
+    blob = json.dumps(audit) + json.dumps(result.get("screenshot"))
+    assert "SECRETQ" not in blob and "hunter2secret" not in blob, blob
+    print("leg2 case2 ok: audit carries host+verb+elapsed, no query/typed text")
+
+    # 3. CLI failure / bad path / unparseable -> NO screenshot, no fallback.
+    for tool_id, content in (
+        ("f1", json.dumps({"ok": False, "action": "web-open",
+                           "url": "https://example.com/", "elapsed_ms": 500,
+                           "error": "page did not load"})),
+        ("f2", json.dumps({"ok": True, "action": "web-open",
+                           "url": "https://example.com/", "elapsed_ms": 500,
+                           "screenshot": "/etc/passwd.png"})),
+        ("f3", json.dumps({"ok": True, "action": "web-open",
+                           "url": "https://example.com/", "elapsed_ms": 500,
+                           "screenshot": _SHOT + "/../../secret.png"})),
+        ("f4", "not json at all"),
+    ):
+        desktop = _Leg2Desktop({_SHOT: _PNG_1PX})
+        session = _leg2_session(desktop)
+        result = _web_pair(
+            session, tool_id,
+            "python3 archetype-computer.py web-open https://example.com/",
+            content)
+        assert "screenshot" not in result, (tool_id, result)
+        assert desktop.shots == 0, (tool_id, "desktop fallback fired")
+        assert session["events"][2]["kind"] == "browser_audit", session["events"]
+    print("leg2 case3 ok: failures carry no screenshot, never desktop fallback")
+
+    # 4. Desktop GUI action keeps desktop capture, labeled source desktop.
+    desktop = _Leg2Desktop()
+    session = _leg2_session(desktop)
+    server._ingest_runner_event(session, {
+        "kind": "tool", "id": "d1", "name": "Bash",
+        "input": {"command": "python3 archetype-computer.py click 10 20"},
+        "summary": "click"})
+    result = {"kind": "tool_result", "tool_use_id": "d1",
+              "is_error": False, "content": "{}"}
+    server._ingest_runner_event(session, result)
+    assert (result.get("screenshot") or {}).get("source") == "desktop", result
+    assert desktop.shots == 1 and len(session["events"]) == 2, session["events"]
+    print("leg2 case4 ok: desktop actions labeled source=desktop")
+
+    # 5. Replay rebuilds audit + aggregates at same positions, no shot read.
+    desktop = _Leg2Desktop({_SHOT: _PNG_1PX})
+    session = _leg2_session(desktop)
+    session["_replaying"] = True
+    result = _web_pair(
+        session, "r1",
+        "python3 archetype-computer.py web-open https://example.com/",
+        json.dumps({"ok": True, "action": "web-open",
+                    "url": "https://example.com/", "elapsed_ms": 3000,
+                    "screenshot": _SHOT}))
+    assert "screenshot" not in result and desktop.files.reads == [], result
+    assert session["events"][2]["kind"] == "browser_audit", session["events"]
+    assert server._browser_usage(session) == {
+        "browser_seconds": 3.0, "browser_actions": 1}
+    print("leg2 case5 ok: replay rebuilds audit/cost, no screenshot read")
+
+    # 6. Takeover route: secret gate, phase validation, natural seq,
+    #    duplicate-safe; status/end carry browser subset fields.
+    os.environ["APP_SECRET"] = "leg2-test-secret"
+    from fastapi.testclient import TestClient
+    client = TestClient(server.app)
+    headers = {"x-app-secret": "leg2-test-secret"}
+    desktop = _Leg2Desktop({_SHOT: _PNG_1PX})
+    session = _leg2_session(desktop)
+    _web_pair(session, "w9",
+              "python3 archetype-computer.py web-open https://example.com/",
+              json.dumps({"ok": True, "action": "web-open",
+                          "url": "https://example.com/", "elapsed_ms": 1500,
+                          "screenshot": _SHOT}))
+    server._register_session(session)
+    try:
+        r = client.post("/api/session/leg2-test-session/takeover",
+                        json={"phase": "start"})
+        assert r.status_code == 401, r.status_code
+        r = client.post("/api/session/nope/takeover",
+                        json={"phase": "start"}, headers=headers)
+        assert r.status_code == 404, r.status_code
+        r = client.post("/api/session/leg2-test-session/takeover",
+                        json={"phase": "sideways"}, headers=headers)
+        assert r.status_code == 400, r.status_code
+        before = len(session["events"])
+        r = client.post("/api/session/leg2-test-session/takeover",
+                        json={"phase": "start"}, headers=headers)
+        assert r.status_code == 200 and r.json()["seq"] == before, r.text
+        event = session["events"][before]
+        assert event["kind"] == "takeover" and event["actor"] == "human", event
+        assert event["phase"] == "start" and event["started_at"] == event["at"], event
+        r = client.post("/api/session/leg2-test-session/takeover",
+                        json={"phase": "start"}, headers=headers)
+        assert r.json().get("duplicate") is True, r.text
+        assert len(session["events"]) == before + 1, session["events"]
+        r = client.post("/api/session/leg2-test-session/takeover",
+                        json={"phase": "end"}, headers=headers)
+        assert r.status_code == 200, r.text
+        event = session["events"][-1]
+        assert event["phase"] == "end" and event["ended_at"] == event["at"], event
+        r = client.get("/api/session/leg2-test-session", headers=headers)
+        body = r.json()
+        assert body["browser_seconds"] == 1.5 and body["browser_actions"] == 1, body
+        assert "active_seconds" in body, body
+        r = client.post("/api/session/leg2-test-session/end", headers=headers)
+        body = r.json()
+        assert body["browser_seconds"] == 1.5 and body["browser_actions"] == 1, body
+    finally:
+        with server._sessions_lock:
+            server.agent_sessions.pop("leg2-test-session", None)
+    print("leg2 case6 ok: takeover attribution + status/end browser fields")
 
 
 if __name__ == "__main__":
