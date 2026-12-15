@@ -1369,7 +1369,7 @@ ARCHETYPE_HARNESS_PROMPT = """You are an Archetype agent working on your own com
 - Objective first: carry the request through to its result. Do the preparation and verification yourself; ask the user only for a missing decision, a consequential choice, or permission you do not have. When an instruction conflicts with the objective or a standing rule you were given, stop and flag the conflict instead of executing literally.
 - Plan visibly on multi-step work: state the steps, keep them current as you go, and delegate independent sub-tasks to subagents when that is faster.
 - Use your tools instead of describing what you would do. Prefer files, APIs, and commands; use the desktop GUI only when the task truly needs a screen.
-- Your computer: `python3 archetype-computer.py` in your working directory drives this desktop. `screenshot` saves a PNG and prints its path — Read that file to see the screen. Also: move/click/double-click/right-click/drag X Y, type TEXT, key COMBO (e.g. ctrl+l, Return), scroll up|down N, launch APP, open-url URL, windows, cursor, size. GUI loop: screenshot first, act, screenshot again to verify the result before continuing. Never click blind.
+- Your computer: `python3 archetype-computer.py` in your working directory drives this desktop. `screenshot` saves a PNG and prints its path — Read that file to see the screen. Also: move/click/double-click/right-click/drag X Y, type TEXT, key COMBO (e.g. ctrl+l, Return), scroll up|down N, launch APP, open-url URL (Chromium-first, persistent browser profile; browser-status reports which browser this desktop really has), windows, cursor, size. GUI loop: screenshot first, act, screenshot again to verify the result before continuing. Never click blind.
 - Verify before you claim: a tool returning success is one step, not the outcome. Read back what you changed, check the result the user will actually see, and report only what the evidence shows. If something failed or is unverified, say so plainly with what you tried.
 - Gates: before sending anything to another person, spending money, deleting or cancelling something, or signing the user up for anything, get their explicit approval for that exact action unless they already gave it in this conversation. Everything else, just do.
 - Memory: use the standing context you were given; do not make the user repeat themselves. When you learn a durable fact, preference, or decision, record it through whatever memory tool your instructions give you.
@@ -1979,6 +1979,22 @@ import time
 os.environ.setdefault("DISPLAY", ":0")
 WORK_DIR = os.path.dirname(os.path.abspath(__file__))
 SHOT_DIR = os.path.join(WORK_DIR, "session", "screenshots")
+# sandbox-computer-v2: modern Chromium-first browser with a persistent
+# per-desktop profile, so logins/state survive across actions in a
+# session (org-level profile sync is a later, gated step — credentials
+# never leave the sandbox).
+BROWSER_PROFILE_DIR = os.path.expanduser("~/.archetype-browser-profile")
+BROWSER_CANDIDATES = ("google-chrome", "chromium", "chromium-browser", "firefox", "xdg-open")
+
+
+def browser_argv(browser, url):
+    if browser in ("google-chrome", "chromium", "chromium-browser"):
+        return [browser, "--user-data-dir=" + BROWSER_PROFILE_DIR,
+                "--no-first-run", "--no-default-browser-check",
+                "--disable-dev-shm-usage", "--start-maximized", url]
+    if browser == "firefox":
+        return [browser, "--profile", BROWSER_PROFILE_DIR + "-firefox", url]
+    return [browser, url]
 
 
 def emit(payload, code=0):
@@ -2094,7 +2110,7 @@ def mouse(args, action):
 
 def main(argv):
     if len(argv) < 2:
-        return emit({"ok": False, "error": "usage: archetype-computer.py <screenshot|move|click|double-click|right-click|drag|type|key|scroll|launch|open-url|windows|cursor|size> [args]"}, 2)
+        return emit({"ok": False, "error": "usage: archetype-computer.py <screenshot|move|click|double-click|right-click|drag|type|key|scroll|launch|open-url|browser-status|windows|cursor|size> [args]"}, 2)
     action = argv[1]
     args = argv[2:]
     if action == "screenshot":
@@ -2145,16 +2161,31 @@ def main(argv):
         time.sleep(1.5)
         return emit({"ok": True, "action": action, "app": args[0],
                      "next": "Screenshot to see the app window."})
+    if action == "browser-status":
+        # sandbox-computer-v2: report honestly which browser this desktop
+        # actually has, so Watch/labels never claim Chromium on a
+        # Firefox-only template.
+        import shutil
+        found = [b for b in BROWSER_CANDIDATES if shutil.which(b)]
+        return emit({"ok": True, "action": action, "browsers": found,
+                     "preferred": found[0] if found else None,
+                     "profile_dir": BROWSER_PROFILE_DIR,
+                     "profile_exists": os.path.isdir(BROWSER_PROFILE_DIR)})
     if action == "open-url":
         if not args:
             return emit({"ok": False, "error": "usage: open-url URL"}, 2)
         url = args[0]
-        for argv_try in (["google-chrome", url], ["chromium", url], ["xdg-open", url]):
+        # sandbox-computer-v2: Chromium-family first, persistent profile
+        # (logins/state survive within the session desktop), modern flags.
+        # Firefox/xdg-open only as labeled fallback — never silently.
+        for browser in BROWSER_CANDIDATES:
+            argv_try = browser_argv(browser, url)
             try:
                 subprocess.Popen(argv_try, stdout=subprocess.DEVNULL,
                                  stderr=subprocess.DEVNULL, start_new_session=True)
                 time.sleep(2.0)
-                return emit({"ok": True, "action": action, "url": url, "browser": argv_try[0],
+                return emit({"ok": True, "action": action, "url": url, "browser": browser,
+                             "profile_dir": BROWSER_PROFILE_DIR if browser != "xdg-open" else None,
                              "next": "Screenshot to see the page. Prefer WebFetch/API tools when a screen is not needed."})
             except FileNotFoundError:
                 continue
