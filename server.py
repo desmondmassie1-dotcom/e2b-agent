@@ -1054,6 +1054,73 @@ class BrowserCheckRequest(BaseModel):
     url: str = "https://example.com"
     organization_id: str | None = None
     mode: str = "desktop"  # desktop | headless (v4: agent browsing)
+    # Leg 2 test surface (battery 2026-12-15): interaction + profile
+    # persistence must be live-testable, not just open+text. verb is
+    # click|type|text|profile-state (headless mode); selector is
+    # required for click/type/text; text is the typed value for
+    # verb=type — it is passed to the sandbox CLI only, never
+    # logged, audited, or echoed in the response.
+    verb: str | None = None
+    selector: str | None = None
+    text: str | None = None
+
+
+_BROWSER_CHECK_VERBS = ("click", "type", "text", "profile-state")
+
+
+def _browser_check_url_error(url):
+    """URL guard for the browser-check endpoint. A guard rejection
+    is a client error (400), never a 502 upstream failure (battery
+    2026-12-15: private-IP rejection surfaced as 502 through the
+    app route, and *.local slipped past the old regex into the
+    sandbox path). Returns a detail string or None."""
+    if not isinstance(url, str) or not url or len(url) > 2000:
+        return "url must be a public https URL"
+    if any(ord(ch) < 33 or ord(ch) == 127 for ch in url):
+        return "url must be a public https URL"
+    match = re.match(r"^https://([^/@:?#]+)(?::\d+)?(?:/\S*)?$", url)
+    if not match:
+        return "url must be a public https URL"
+    host = match.group(1).lower().rstrip(".")
+    if host == "localhost" or host.endswith(".local") or "." not in host:
+        return "url must be a public https URL"
+    parts = host.split(".")
+    if all(part.isdigit() for part in parts):
+        if len(parts) != 4:
+            return "url must be a public https URL"
+        a, b = int(parts[0]), int(parts[1])
+        if a in (0, 10, 127) or (a == 172 and 16 <= b <= 31) or (
+            a == 192 and b == 168
+        ) or (a == 169 and b == 254) or a >= 224:
+            return "url must be a public https URL"
+        return None  # public IP literal
+    if not re.match(r"^[a-z0-9]([a-z0-9.-]*[a-z0-9])?\.[a-z]{2,}$", host):
+        return "url must be a public https URL"
+    return None
+
+
+def _browser_check_verb_error(payload):
+    """Validate verb/selector/text params. Returns detail or None.
+    The typed text value is never included in any message."""
+    verb = (payload.verb or "").strip().lower() or None
+    if verb is None:
+        return None
+    if verb not in _BROWSER_CHECK_VERBS:
+        return "verb must be click, type, text, or profile-state"
+    if (payload.mode or "desktop") != "headless":
+        return "verb requires mode=headless"
+    selector = (payload.selector or "").strip()
+    if verb in ("click", "type", "text"):
+        if not selector:
+            return "selector is required for verb=" + verb
+        if len(selector) > 500 or any(ord(ch) < 32 for ch in selector):
+            return "selector is invalid"
+    if verb == "type":
+        if not payload.text:
+            return "text is required for verb=type"
+        if len(payload.text) > 2000:
+            return "text is too long"
+    return None
 
 
 def _cli_json(desktop, args, timeout=90):
@@ -1073,7 +1140,8 @@ def _cli_json(desktop, args, timeout=90):
             "stderr_tail": (err or "")[-500:]}
 
 
-def _browser_check(url, organization_id=None, mode="desktop"):
+def _browser_check(url, organization_id=None, mode="desktop",
+                   verb=None, selector=None, text=None):
     import base64 as _b64
 
     started = time.time()
@@ -1089,11 +1157,25 @@ def _browser_check(url, organization_id=None, mode="desktop"):
         if mode == "headless":
             # sandbox-computer-v4 proof: headless Chromium tool opens the
             # real page, verifies load, screenshots for Watch; then a
-            # web-act text extraction on the same persistent profile.
+            # web-act on the same persistent profile. Default act is
+            # text h1 (informational); an explicit verb
+            # (click|type|text|profile-state, Leg 2 test surface) is
+            # part of the verdict — its failure flips ok false. Typed
+            # text goes to the sandbox CLI via shlex-quoted argv only;
+            # it is never logged or echoed here.
             opened = _cli_json(desktop, "web-open " + shlex.quote(url), timeout=120)
-            acted = _cli_json(
-                desktop, "web-act " + shlex.quote(url) + " text h1", timeout=120)
-            shot_path = (opened.get("result") or {}).get("screenshot")
+            verb = (verb or "").strip().lower() or None
+            acted = None
+            if verb in ("click", "type", "text"):
+                act_args = "web-act " + shlex.quote(url) + " " + verb + " " + shlex.quote(selector or "")
+                if verb == "type":
+                    act_args += " " + shlex.quote(text or "")
+                acted = _cli_json(desktop, act_args, timeout=120)
+            elif verb is None:
+                acted = _cli_json(
+                    desktop, "web-act " + shlex.quote(url) + " text h1", timeout=120)
+            shot_path = ((acted or {}).get("result") or {}).get("screenshot") or \
+                (opened.get("result") or {}).get("screenshot")
             screenshot_b64 = None
             if shot_path:
                 try:
@@ -1102,24 +1184,46 @@ def _browser_check(url, organization_id=None, mode="desktop"):
                         screenshot_b64 = _b64.b64encode(bytes(raw)).decode()
                 except Exception:
                     screenshot_b64 = None
+            # Profile state: existence only (dir, Local State, cookies
+            # file) — never profile contents. Two headless launches
+            # above (open + act) shared this profile, so presence
+            # after both is the persistence evidence available in one
+            # check desktop.
             _, profile_ls, _ = _run_check(
                 desktop,
-                'test -d "$HOME/.archetype-browser-profile-headless" '
-                '&& echo HEADLESS_PROFILE_PRESENT; '
-                'ls "$HOME/.archetype-browser-profile-headless" 2>/dev/null | head -10',
+                'P="$HOME/.archetype-browser-profile-headless"; '
+                'test -d "$P" && echo HEADLESS_PROFILE_PRESENT; '
+                'test -f "$P/Local State" && echo LOCAL_STATE_PRESENT; '
+                'test -f "$P/Default/Cookies" && echo COOKIES_PRESENT; '
+                'ls "$P" 2>/dev/null | head -10',
                 timeout=60)
+            profile_state = {
+                "profile_present": "HEADLESS_PROFILE_PRESENT" in (profile_ls or ""),
+                "local_state_present": "LOCAL_STATE_PRESENT" in (profile_ls or ""),
+                "cookies_present": "COOKIES_PRESENT" in (profile_ls or ""),
+            }
+            open_ok = bool((opened.get("result") or {}).get("ok"))
+            if verb in ("click", "type", "text"):
+                ok = open_ok and bool((acted.get("result") or {}).get("ok"))
+            elif verb == "profile-state":
+                ok = open_ok and profile_state["profile_present"]
+            else:
+                ok = open_ok
             return {
-                "ok": bool((opened.get("result") or {}).get("ok")),
+                "ok": ok,
                 "mode": "headless",
+                "verb": verb,
                 "sandbox_id": sandbox_id,
                 "url": url,
                 "elapsed_seconds": round(time.time() - started, 1),
                 "browser_status_before": status_before,
                 "web_open": opened,
-                "web_act_text": acted,
+                "web_act": acted,
+                "web_act_text": acted if verb is None else None,
                 "screenshot_png_base64": screenshot_b64,
+                "profile_state": profile_state,
                 "profile_listing": (profile_ls or "")[-1000:],
-                "headless_profile_present": "HEADLESS_PROFILE_PRESENT" in (profile_ls or ""),
+                "headless_profile_present": profile_state["profile_present"],
             }
         opened = _cli_json(desktop, "open-url " + shlex.quote(url), timeout=60)
         time.sleep(5)
@@ -1147,7 +1251,9 @@ def _browser_check(url, organization_id=None, mode="desktop"):
         reopened = _cli_json(desktop, "open-url " + shlex.quote(url), timeout=60)
         status_after = _cli_json(desktop, "browser-status")
         return {
-            "ok": True,
+            # No false success: ok only when the page opened in a
+            # verified-alive browser AND screenshot evidence exists.
+            "ok": bool((opened.get("result") or {}).get("ok")) and bool(screenshot_b64),
             "sandbox_id": sandbox_id,
             "url": url,
             "elapsed_seconds": round(time.time() - started, 1),
@@ -1179,13 +1285,19 @@ async def desktop_browser_check(payload: BrowserCheckRequest,
             detail="e2b not configured: E2B_API_KEY is not set on the server",
         )
     url = (payload.url or "https://example.com").strip()
-    if not re.match(r"^https://[A-Za-z0-9.-]+\.[A-Za-z]{2,}(/\S*)?$", url):
-        raise HTTPException(status_code=400,
-                            detail="url must be a public https URL")
+    # Guard rejections are 400 (client error), never 502.
+    url_error = _browser_check_url_error(url)
+    if url_error:
+        raise HTTPException(status_code=400, detail=url_error)
+    verb_error = _browser_check_verb_error(payload)
+    if verb_error:
+        raise HTTPException(status_code=400, detail=verb_error)
     try:
         return await asyncio.wait_for(
-            asyncio.to_thread(_browser_check, url, payload.organization_id,
-                              payload.mode if payload.mode in ("desktop", "headless") else "desktop"),
+            asyncio.to_thread(
+                _browser_check, url, payload.organization_id,
+                payload.mode if payload.mode in ("desktop", "headless") else "desktop",
+                payload.verb, payload.selector, payload.text),
             timeout=300,
         )
     except asyncio.TimeoutError:
@@ -2591,6 +2703,85 @@ def _headless_chrome():
     return None
 
 
+def _net_error_code(probe):
+    """Chrome error-page detection (battery 2026-12-15: NXDOMAIN
+    counted as a successful load because the interstitial has a
+    title and body text). Returns the net error code string when
+    the probe is a Chrome error interstitial, else None. Signals,
+    strongest first: chrome-error:// URL, the neterror DOM marker,
+    or an error-code token together with interstitial phrasing —
+    a real page merely mentioning ERR_ codes in an article must
+    not fail, so a bare code token alone is not enough."""
+    import re as _re
+    if not isinstance(probe, dict):
+        return None
+    text = probe.get("x") or ""
+    match = _re.search(r"(DNS_PROBE_FINISHED_[A-Z_]+|ERR_[A-Z][A-Z_]+)", text)
+    code = (probe.get("ec") or "").strip() or (match.group(1) if match else None)
+    url = probe.get("u") or ""
+    if url.startswith("chrome-error://"):
+        return code or "ERR_FAILED"
+    if probe.get("ne"):
+        return code or "ERR_FAILED"
+    interstitial = ("This site can" in text and "be reached" in text) or \\
+        "This page isn" in text and "working" in text
+    if code and interstitial:
+        return code
+    return None
+
+
+def _page_probe(cdp):
+    """One DOM probe: readyState, title, URL, body text, and the
+    Chrome neterror markers _net_error_code reads."""
+    res = cdp.call("Runtime.evaluate", {
+        "expression": "JSON.stringify({s:document.readyState,"
+                      "t:document.title,u:location.href,"
+                      "x:(document.body?document.body.innerText:'').slice(0,4000),"
+                      "ne:!!document.querySelector('#main-frame-error,.neterror'),"
+                      "ec:((document.querySelector('.error-code')||{}).innerText||'')})",
+        "returnByValue": True})
+    val = ((res.get("result") or {}).get("value")) or "{}"
+    try:
+        page = json.loads(val)
+    except Exception:
+        page = {}
+    return page if isinstance(page, dict) else {}
+
+
+def _wait_page_settled(cdp, timeout=30):
+    """Poll until the page is honestly settled (battery 2026-12-15:
+    SPA screenshot raced hydration — title present, body text empty,
+    blank dark frame filed as evidence). Settled means: body text
+    present and stable across two polls with readyState
+    interactive/complete; or, for a legitimately textless page,
+    readyState complete with a stable probe for a bounded window.
+    A net-error interstitial returns immediately. Returns
+    (probe, settled_bool); the caller fails on net error and
+    reports settled honestly instead of claiming a render it
+    never saw."""
+    deadline = time.time() + timeout
+    started = time.time()
+    probe = {}
+    last_key = None
+    stable = 0
+    while time.time() < deadline:
+        time.sleep(0.5)
+        probe = _page_probe(cdp)
+        if _net_error_code(probe):
+            return probe, False
+        text = (probe.get("x") or "").strip()
+        key = (probe.get("s"), probe.get("t"), text[:500])
+        stable = stable + 1 if key == last_key else 0
+        last_key = key
+        ready = probe.get("s") in ("interactive", "complete")
+        if ready and text and stable >= 1:
+            return probe, True
+        if probe.get("s") == "complete" and stable >= 3 and \\
+                time.time() - started >= 6:
+            return probe, bool(text)
+    return probe, False
+
+
 def web_tool(args, action):
     """web-open URL | web-act URL click SELECTOR | web-act URL type SELECTOR TEXT | web-act URL text [SELECTOR]"""
     global _WEB_STARTED_AT
@@ -2653,22 +2844,26 @@ def web_tool(args, action):
                          "error": "CDP endpoint never came up"}, 1)
         cdp = _CdpWs(ws_url)
         cdp.call("Page.enable")
-        cdp.call("Page.navigate", {"url": url})
-        # Verify load: readyState complete/interactive with a title or text.
-        title, text = "", ""
-        deadline = time.time() + 30
-        while time.time() < deadline:
-            time.sleep(0.5)
-            res = cdp.call("Runtime.evaluate", {
-                "expression": "JSON.stringify({s:document.readyState,"
-                              "t:document.title,"
-                              "x:(document.body?document.body.innerText:'').slice(0,4000)})",
-                "returnByValue": True})
-            val = ((res.get("result") or {}).get("value")) or "{}"
-            page = json.loads(val)
-            title, text = page.get("t", ""), page.get("x", "")
-            if page.get("s") in ("interactive", "complete") and (title or text.strip()):
-                break
+        nav = cdp.call("Page.navigate", {"url": url})
+        # Verify load honestly (battery 2026-12-15): a Chrome error
+        # interstitial (NXDOMAIN etc.) has a title and body text but
+        # is NOT a load — fail with the net error code, no screenshot.
+        # An SPA must settle (body text present + stable) before the
+        # screenshot, or Watch files a blank frame as evidence.
+        page, settled = _wait_page_settled(cdp, timeout=30)
+        title, text = page.get("t", ""), page.get("x", "")
+        error_code = _net_error_code(page)
+        if (not error_code and not settled and isinstance(nav, dict)
+                and nav.get("errorText")):
+            import re as _re
+            m = _re.search(r"(DNS_PROBE_FINISHED_[A-Z_]+|ERR_[A-Z][A-Z_]+)",
+                           str(nav.get("errorText")))
+            error_code = m.group(1) if m else str(nav.get("errorText"))[:80]
+        if error_code:
+            return emit({"ok": False, "action": action, "url": url,
+                         "browser": browser, "verb": verb,
+                         "error": "page load failed: " + error_code,
+                         "error_code": error_code, "title": title}, 1)
         if not (title or text.strip()):
             return emit({"ok": False, "action": action, "url": url,
                          "browser": browser,
@@ -2699,13 +2894,16 @@ def web_tool(args, action):
                 return emit({"ok": False, "action": action, "url": url,
                              "browser": browser, "verb": verb,
                              "error": "selector not found: " + selector}, 1)
-            time.sleep(1.5)
-            res = cdp.call("Runtime.evaluate", {
-                "expression": "JSON.stringify({t:document.title,"
-                              "u:location.href,"
-                              "x:(document.body?document.body.innerText:'').slice(0,4000)})",
-                "returnByValue": True})
-            page = json.loads(((res.get("result") or {}).get("value")) or "{}")
+            # The action may navigate (possibly to an error page) or
+            # re-render an SPA: settle again before evidence, and a
+            # net-error landing is an honest failure, not a success.
+            page, settled = _wait_page_settled(cdp, timeout=15)
+            error_code = _net_error_code(page)
+            if error_code:
+                return emit({"ok": False, "action": action, "url": url,
+                             "browser": browser, "verb": verb,
+                             "error": "page load failed after " + verb + ": " + error_code,
+                             "error_code": error_code}, 1)
             title, text = page.get("t", title), page.get("x", text)
             url = page.get("u", url)
         elif verb == "text" and len(args) > 2:
@@ -2733,6 +2931,7 @@ def web_tool(args, action):
             fh.write(raw)
         return emit({"ok": True, "action": action, "url": url,
                      "browser": browser, "headless": True,
+                     "settled": settled,
                      "title": title, "text_excerpt": text.strip()[:2000],
                      "verb": verb, "acted": acted,
                      "screenshot": shot_path, "screenshot_bytes": len(raw),

@@ -99,6 +99,7 @@ def main():
         assert isinstance(out.get("elapsed_ms"), int) and out["elapsed_ms"] >= 0, out
     print("case4 ok: web-open URL guard blocks private/file/dash schemes")
     leg2_server_tests()
+    battery_tests()
     print("ALL BROWSER CLI TESTS PASS")
 
 
@@ -301,6 +302,126 @@ def leg2_server_tests():
         with server._sessions_lock:
             server.agent_sessions.pop("leg2-test-session", None)
     print("leg2 case6 ok: takeover attribution + status/end browser fields")
+
+
+
+
+# --- Battery 2026-12-15 fixes: net-error loads, SPA settle, guard 400,
+#     browser-check verb params -------------------------------------------
+def _cli_namespace():
+    ns = {"__file__": "/tmp/archetype-computer.py", "__name__": "cli_under_test"}
+    exec(server.COMPUTER_CLI_PY, ns)
+    return ns
+
+
+class _FakeTime:
+    def __init__(self):
+        self.now = 1000.0
+
+    def time(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+
+class _FakeCdp:
+    """Scripted _page_probe answers via Runtime.evaluate payloads."""
+
+    def __init__(self, probes):
+        self.probes = list(probes)
+        self.calls = 0
+
+    def call(self, method, params=None, timeout=30):
+        self.calls += 1
+        probe = self.probes[min(self.calls - 1, len(self.probes) - 1)]
+        return {"result": {"value": json.dumps(probe)}}
+
+
+def battery_tests():
+    ns = _cli_namespace()
+    net_error = ns["_net_error_code"]
+    # 1. NXDOMAIN interstitial is a failed load with its error code;
+    #    a real page mentioning error codes is not.
+    assert net_error({
+        "u": "https://this-domain-does-not-exist-xyz123.com",
+        "x": "This site can’t be reached\nDNS_PROBE_FINISHED_NXDOMAIN",
+        "ne": True, "ec": "DNS_PROBE_FINISHED_NXDOMAIN",
+    }) == "DNS_PROBE_FINISHED_NXDOMAIN"
+    assert net_error({"u": "chrome-error://chromewebdata/", "x": "",
+                      "ne": False, "ec": ""}) == "ERR_FAILED"
+    assert net_error({
+        "u": "https://news.example/story",
+        "x": "Explaining ERR_NAME_NOT_RESOLVED and DNS failures",
+        "ne": False, "ec": ""}) is None
+    assert net_error({"u": "https://example.com", "x": "Example Domain",
+                      "ne": False, "ec": ""}) is None
+    print("battery case1 ok: net-error interstitial fails, article does not")
+
+    # 2. SPA settle: title-first/empty-text polls must not settle;
+    #    stable body text does. Net error returns immediately.
+    ns["time"] = _FakeTime()
+    spa = {"s": "complete", "t": "Archetype", "u": "https://app.example/",
+           "x": "", "ne": False, "ec": ""}
+    rendered = dict(spa, x="Welcome back\nSign in")
+    cdp = _FakeCdp([spa, spa, spa, rendered, rendered, rendered])
+    probe, settled = ns["_wait_page_settled"](cdp, timeout=30)
+    assert settled is True and "Welcome back" in probe["x"], (probe, settled)
+    assert cdp.calls >= 5, cdp.calls  # waited past the blank frames
+    nx = {"s": "complete", "t": "nope.example", "u": "https://nope.example/",
+          "x": "This site can’t be reached\nDNS_PROBE_FINISHED_NXDOMAIN",
+          "ne": True, "ec": "DNS_PROBE_FINISHED_NXDOMAIN"}
+    cdp = _FakeCdp([nx])
+    probe, settled = ns["_wait_page_settled"](cdp, timeout=30)
+    assert settled is False and net_error(probe) == "DNS_PROBE_FINISHED_NXDOMAIN"
+    assert cdp.calls == 1, cdp.calls
+    print("battery case2 ok: SPA settle waits for body text, net error fast-fails")
+
+    # 3+4. Endpoint: guard rejections are 400 (never 502); verb params
+    #      validated; typed text never echoed.
+    os.environ["APP_SECRET"] = "battery-test-secret"
+    os.environ["E2B_API_KEY"] = "dummy-e2b-key"
+    from fastapi.testclient import TestClient
+    client = TestClient(server.app)
+    headers = {"x-app-secret": "battery-test-secret"}
+    for bad_url in ("https://127.0.0.1/admin", "https://192.168.1.1/",
+                    "https://10.0.0.5/", "https://foo.local/",
+                    "https://localhost/", "http://example.com/",
+                    "https://user:pass@example.com/"):
+        r = client.post("/api/desktop/browser-check",
+                        json={"url": bad_url, "mode": "headless"},
+                        headers=headers)
+        assert r.status_code == 400, (bad_url, r.status_code, r.text)
+    r = client.post("/api/desktop/browser-check",
+                    json={"url": "https://example.com", "mode": "headless",
+                          "verb": "explode"}, headers=headers)
+    assert r.status_code == 400, r.text
+    r = client.post("/api/desktop/browser-check",
+                    json={"url": "https://example.com", "mode": "headless",
+                          "verb": "click"}, headers=headers)
+    assert r.status_code == 400 and "selector" in r.text, r.text
+    r = client.post("/api/desktop/browser-check",
+                    json={"url": "https://example.com", "mode": "headless",
+                          "verb": "type", "selector": "#pw"}, headers=headers)
+    assert r.status_code == 400 and "text is required" in r.text, r.text
+    r = client.post("/api/desktop/browser-check",
+                    json={"url": "https://example.com", "mode": "desktop",
+                          "verb": "click", "selector": "a"}, headers=headers)
+    assert r.status_code == 400 and "headless" in r.text, r.text
+    # Valid verb params pass validation (fails later on missing E2B in
+    # this stub env, which is a 502 upstream — not a 400 rejection),
+    # and the typed value appears nowhere in the response.
+    r = client.post("/api/desktop/browser-check",
+                    json={"url": "https://example.com", "mode": "headless",
+                          "verb": "type", "selector": "#q",
+                          "text": "hunter2secret"}, headers=headers)
+    assert r.status_code != 400, r.text
+    assert "hunter2secret" not in r.text, r.text
+    r = client.post("/api/desktop/browser-check",
+                    json={"url": "https://example.com", "mode": "headless",
+                          "verb": "profile-state"}, headers=headers)
+    assert r.status_code != 400, r.text
+    print("battery case3+4 ok: guard=400, verb params validated, text not echoed")
 
 
 if __name__ == "__main__":
