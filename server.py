@@ -9,6 +9,9 @@ Endpoints:
   POST /api/work        -> v2: start a Claude Code job in a VISIBLE E2B desktop
                            sandbox; returns {job_id, sandbox_id, stream_url}.
   GET  /api/work/{id}   -> v2: poll job status, log tail, result, stream URL.
+  POST /api/desktop/browser-check -> sandbox-computer-v3: live-proof the
+                           desktop browser (status, open real page,
+                           screenshot, profile persistence), then kill it.
   POST /api/image       -> Studio: generate ONE image via OpenRouter's Images
                            API; returns it as a data URL.
   POST /api/video       -> Studio: submit ONE video job to OpenRouter's
@@ -1037,6 +1040,122 @@ def _provider_error_message(resp):
     return _short(message or f"HTTP {resp.status_code}", IMAGE_ERROR_CHARS)
 
 
+
+# --- sandbox-computer-v3 live browser check (2026-12-15) -------------------
+# Desmond: "letsfixitnowthen" — prove on a REAL desktop which browser the
+# stock template ships, that Chromium opens a real page, screenshot it,
+# and verify the persistent profile. Secret-gated like every endpoint;
+# spins one desktop, kills it in finally, reports elapsed seconds so the
+# session cost is receipts, not vibes.
+class BrowserCheckRequest(BaseModel):
+    url: str = "https://example.com"
+    organization_id: str | None = None
+
+
+def _cli_json(desktop, args, timeout=90):
+    code, out, err = _run_check(
+        desktop,
+        "python3 " + shlex.quote(COMPUTER_CLI_PATH) + " " + args,
+        timeout=timeout,
+    )
+    parsed = None
+    for line in reversed((out or "").strip().splitlines()):
+        try:
+            parsed = json.loads(line)
+            break
+        except Exception:
+            continue
+    return {"exit_code": code, "result": parsed,
+            "stderr_tail": (err or "")[-500:]}
+
+
+def _browser_check(url, organization_id=None):
+    import base64 as _b64
+
+    started = time.time()
+    desktop = _create_desktop(metadata={
+        "purpose": "browser-check",
+        "organization_id": organization_id or "lab",
+    })
+    try:
+        sandbox_id = getattr(desktop, "sandbox_id", None)
+        _run_check(desktop, f"mkdir -p {WORK_DIR}", timeout=60)
+        desktop.files.write(COMPUTER_CLI_PATH, COMPUTER_CLI_PY)
+        status_before = _cli_json(desktop, "browser-status")
+        opened = _cli_json(desktop, "open-url " + shlex.quote(url), timeout=60)
+        time.sleep(5)
+        windows = _cli_json(desktop, "windows", timeout=60)
+        shot = _cli_json(desktop, "screenshot browser-check.png", timeout=60)
+        screenshot_b64 = None
+        shot_path = ((shot.get("result") or {}).get("path")
+                     or (WORK_DIR + "/browser-check.png"))
+        try:
+            raw = desktop.files.read(shot_path, format="bytes")
+            if isinstance(raw, (bytes, bytearray)) and 0 < len(raw) <= 4_000_000:
+                screenshot_b64 = _b64.b64encode(bytes(raw)).decode()
+        except Exception:
+            screenshot_b64 = None
+        # Persistence: profile dir + Chrome "Local State" must exist after
+        # first launch, and a second open-url must hand off to the running
+        # instance (same profile) instead of dying or spawning Firefox.
+        _, profile_ls, _ = _run_check(
+            desktop,
+            'ls -a "$HOME/.archetype-browser-profile" 2>/dev/null | head -20; '
+            'test -f "$HOME/.archetype-browser-profile/Local State" '
+            '&& echo LOCAL_STATE_PRESENT',
+            timeout=60,
+        )
+        reopened = _cli_json(desktop, "open-url " + shlex.quote(url), timeout=60)
+        status_after = _cli_json(desktop, "browser-status")
+        return {
+            "ok": True,
+            "sandbox_id": sandbox_id,
+            "url": url,
+            "elapsed_seconds": round(time.time() - started, 1),
+            "browser_status_before": status_before,
+            "open_url": opened,
+            "windows": windows,
+            "screenshot": {k: v for k, v in shot.items() if k != "result"},
+            "screenshot_result": shot.get("result"),
+            "screenshot_png_base64": screenshot_b64,
+            "profile_listing": (profile_ls or "")[-1000:],
+            "local_state_present": "LOCAL_STATE_PRESENT" in (profile_ls or ""),
+            "reopen_url": reopened,
+            "browser_status_after": status_after,
+        }
+    finally:
+        try:
+            desktop.kill()
+        except Exception:
+            pass
+
+
+@app.post("/api/desktop/browser-check")
+async def desktop_browser_check(payload: BrowserCheckRequest,
+                                x_app_secret: str | None = Header(default=None)):
+    check_app_secret(x_app_secret)
+    if not os.environ.get("E2B_API_KEY"):
+        raise HTTPException(
+            status_code=503,
+            detail="e2b not configured: E2B_API_KEY is not set on the server",
+        )
+    url = (payload.url or "https://example.com").strip()
+    if not re.match(r"^https://[A-Za-z0-9.-]+\.[A-Za-z]{2,}(/\S*)?$", url):
+        raise HTTPException(status_code=400,
+                            detail="url must be a public https URL")
+    try:
+        return await asyncio.wait_for(
+            asyncio.to_thread(_browser_check, url, payload.organization_id),
+            timeout=300,
+        )
+    except asyncio.TimeoutError:
+        raise HTTPException(status_code=504,
+                            detail="browser check timed out after 300s")
+    except Exception as exc:
+        raise HTTPException(status_code=502,
+                            detail=f"browser check failed: {exc}"[:500])
+
+
 @app.post("/api/image")
 async def generate_image(payload: ImageRequest, x_app_secret: str | None = Header(default=None)):
     check_app_secret(x_app_secret)
@@ -1984,15 +2103,27 @@ SHOT_DIR = os.path.join(WORK_DIR, "session", "screenshots")
 # session (org-level profile sync is a later, gated step — credentials
 # never leave the sandbox).
 BROWSER_PROFILE_DIR = os.path.expanduser("~/.archetype-browser-profile")
-BROWSER_CANDIDATES = ("google-chrome", "chromium", "chromium-browser", "firefox", "xdg-open")
+BROWSER_LOG_PATH = os.path.expanduser("~/.archetype-browser.log")
+# sandbox-computer-v3 (2026-12-15): the stock E2B desktop template ships
+# Google Chrome as `google-chrome-stable` (plus Firefox ESR as the system
+# default) — v2's candidate list missed the -stable binary name, and
+# Chrome in a container dies silently without --no-sandbox while Popen
+# still reports success. That is how agents ended up on old Firefox (or
+# no window at all) while open-url claimed ok. Candidates now cover the
+# real binary names, flags are container-safe, and open-url verifies the
+# process is still alive before claiming success.
+CHROMIUM_FAMILY = ("google-chrome-stable", "google-chrome", "chromium",
+                   "chromium-browser")
+BROWSER_CANDIDATES = CHROMIUM_FAMILY + ("firefox", "firefox-esr", "xdg-open")
 
 
 def browser_argv(browser, url):
-    if browser in ("google-chrome", "chromium", "chromium-browser"):
+    if browser in CHROMIUM_FAMILY:
         return [browser, "--user-data-dir=" + BROWSER_PROFILE_DIR,
                 "--no-first-run", "--no-default-browser-check",
-                "--disable-dev-shm-usage", "--start-maximized", url]
-    if browser == "firefox":
+                "--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage",
+                "--password-store=basic", "--start-maximized", url]
+    if browser in ("firefox", "firefox-esr"):
         return [browser, "--profile", BROWSER_PROFILE_DIR + "-firefox", url]
     return [browser, url]
 
@@ -2167,29 +2298,59 @@ def main(argv):
         # Firefox-only template.
         import shutil
         found = [b for b in BROWSER_CANDIDATES if shutil.which(b)]
+        versions = {}
+        for b in found:
+            if b == "xdg-open":
+                continue
+            code, out, err = run([b, "--version"], timeout=15)
+            versions[b] = (out or err or ("exit " + str(code)))[:120]
         return emit({"ok": True, "action": action, "browsers": found,
                      "preferred": found[0] if found else None,
+                     "versions": versions,
                      "profile_dir": BROWSER_PROFILE_DIR,
                      "profile_exists": os.path.isdir(BROWSER_PROFILE_DIR)})
     if action == "open-url":
         if not args:
             return emit({"ok": False, "error": "usage: open-url URL"}, 2)
         url = args[0]
-        # sandbox-computer-v2: Chromium-family first, persistent profile
-        # (logins/state survive within the session desktop), modern flags.
-        # Firefox/xdg-open only as labeled fallback — never silently.
+        # sandbox-computer-v3: Chromium-family first, persistent profile,
+        # container-safe flags, and an ALIVE check — a browser that dies
+        # on launch (missing --no-sandbox, broken profile) must fall
+        # through to the next candidate with its stderr logged, never
+        # report ok over an empty desktop. Firefox/xdg-open only as
+        # labeled fallback.
+        import shutil
+        attempts = []
         for browser in BROWSER_CANDIDATES:
+            if not shutil.which(browser):
+                continue
             argv_try = browser_argv(browser, url)
             try:
-                subprocess.Popen(argv_try, stdout=subprocess.DEVNULL,
-                                 stderr=subprocess.DEVNULL, start_new_session=True)
-                time.sleep(2.0)
-                return emit({"ok": True, "action": action, "url": url, "browser": browser,
-                             "profile_dir": BROWSER_PROFILE_DIR if browser != "xdg-open" else None,
-                             "next": "Screenshot to see the page. Prefer WebFetch/API tools when a screen is not needed."})
-            except FileNotFoundError:
+                log = open(BROWSER_LOG_PATH, "ab")
+                proc = subprocess.Popen(argv_try, stdout=log, stderr=log,
+                                        start_new_session=True)
+            except (FileNotFoundError, OSError) as exc:
+                attempts.append({"browser": browser, "error": str(exc)[:200]})
                 continue
-        return emit({"ok": False, "action": action, "error": "no browser found on this desktop"}, 1)
+            time.sleep(2.5)
+            handed_off = False
+            if proc.poll() is not None and proc.returncode == 0 and browser in CHROMIUM_FAMILY:
+                # A second open-url hands the URL to the already-running
+                # Chrome instance (same profile) and exits 0 — that is
+                # success, not death. Verify a profile process exists.
+                code, out, _ = run(["pgrep", "-f", BROWSER_PROFILE_DIR], timeout=10)
+                handed_off = code == 0 and bool(out.strip())
+            if proc.poll() is None or handed_off:
+                return emit({"ok": True, "action": action, "url": url, "browser": browser,
+                             "pid": proc.pid, "alive": True,
+                             "profile_dir": BROWSER_PROFILE_DIR if browser != "xdg-open" else None,
+                             "attempts": attempts,
+                             "next": "Screenshot to see the page. Prefer WebFetch/API tools when a screen is not needed."})
+            attempts.append({"browser": browser, "exit_code": proc.returncode,
+                             "log": BROWSER_LOG_PATH})
+        return emit({"ok": False, "action": action,
+                     "error": "no browser stayed alive on this desktop",
+                     "attempts": attempts}, 1)
     if action == "windows":
         code, out, err = run(["wmctrl", "-l"])
         if code != 0:
