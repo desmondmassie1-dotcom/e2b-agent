@@ -87,6 +87,14 @@ def main():
     tried = [a["browser"] for a in opened["attempts"]]
     assert tried[:2] == ["google-chrome-stable", "firefox"], opened
     print("case3 ok: all-dead is an honest failure")
+
+    # Case 4: headless web tool URL guard (sandbox-computer-v4).
+    for bad in ("http://127.0.0.1/admin", "file:///etc/passwd", "--headless",
+                "https://192.168.1.1/", "javascript:alert(1)",
+                "http://localhost:8080/"):
+        code, out = run_cli(cli_path, env, "web-open", bad)
+        assert code == 2 and out["ok"] is False, (bad, out)
+    print("case4 ok: web-open URL guard blocks private/file/dash schemes")
     print("ALL BROWSER CLI TESTS PASS")
 
 

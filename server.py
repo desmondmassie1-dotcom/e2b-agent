@@ -1050,6 +1050,7 @@ def _provider_error_message(resp):
 class BrowserCheckRequest(BaseModel):
     url: str = "https://example.com"
     organization_id: str | None = None
+    mode: str = "desktop"  # desktop | headless (v4: agent browsing)
 
 
 def _cli_json(desktop, args, timeout=90):
@@ -1069,7 +1070,7 @@ def _cli_json(desktop, args, timeout=90):
             "stderr_tail": (err or "")[-500:]}
 
 
-def _browser_check(url, organization_id=None):
+def _browser_check(url, organization_id=None, mode="desktop"):
     import base64 as _b64
 
     started = time.time()
@@ -1082,6 +1083,41 @@ def _browser_check(url, organization_id=None):
         _run_check(desktop, f"mkdir -p {WORK_DIR}", timeout=60)
         desktop.files.write(COMPUTER_CLI_PATH, COMPUTER_CLI_PY)
         status_before = _cli_json(desktop, "browser-status")
+        if mode == "headless":
+            # sandbox-computer-v4 proof: headless Chromium tool opens the
+            # real page, verifies load, screenshots for Watch; then a
+            # web-act text extraction on the same persistent profile.
+            opened = _cli_json(desktop, "web-open " + shlex.quote(url), timeout=120)
+            acted = _cli_json(
+                desktop, "web-act " + shlex.quote(url) + " text h1", timeout=120)
+            shot_path = (opened.get("result") or {}).get("screenshot")
+            screenshot_b64 = None
+            if shot_path:
+                try:
+                    raw = desktop.files.read(shot_path, format="bytes")
+                    if isinstance(raw, (bytes, bytearray)) and 0 < len(raw) <= 4_000_000:
+                        screenshot_b64 = _b64.b64encode(bytes(raw)).decode()
+                except Exception:
+                    screenshot_b64 = None
+            _, profile_ls, _ = _run_check(
+                desktop,
+                'test -d "$HOME/.archetype-browser-profile-headless" '
+                '&& echo HEADLESS_PROFILE_PRESENT; '
+                'ls "$HOME/.archetype-browser-profile-headless" 2>/dev/null | head -10',
+                timeout=60)
+            return {
+                "ok": bool((opened.get("result") or {}).get("ok")),
+                "mode": "headless",
+                "sandbox_id": sandbox_id,
+                "url": url,
+                "elapsed_seconds": round(time.time() - started, 1),
+                "browser_status_before": status_before,
+                "web_open": opened,
+                "web_act_text": acted,
+                "screenshot_png_base64": screenshot_b64,
+                "profile_listing": (profile_ls or "")[-1000:],
+                "headless_profile_present": "HEADLESS_PROFILE_PRESENT" in (profile_ls or ""),
+            }
         opened = _cli_json(desktop, "open-url " + shlex.quote(url), timeout=60)
         time.sleep(5)
         windows = _cli_json(desktop, "windows", timeout=60)
@@ -1145,7 +1181,8 @@ async def desktop_browser_check(payload: BrowserCheckRequest,
                             detail="url must be a public https URL")
     try:
         return await asyncio.wait_for(
-            asyncio.to_thread(_browser_check, url, payload.organization_id),
+            asyncio.to_thread(_browser_check, url, payload.organization_id,
+                              payload.mode if payload.mode in ("desktop", "headless") else "desktop"),
             timeout=300,
         )
     except asyncio.TimeoutError:
@@ -1488,7 +1525,7 @@ ARCHETYPE_HARNESS_PROMPT = """You are an Archetype agent working on your own com
 - Objective first: carry the request through to its result. Do the preparation and verification yourself; ask the user only for a missing decision, a consequential choice, or permission you do not have. When an instruction conflicts with the objective or a standing rule you were given, stop and flag the conflict instead of executing literally.
 - Plan visibly on multi-step work: state the steps, keep them current as you go, and delegate independent sub-tasks to subagents when that is faster.
 - Use your tools instead of describing what you would do. Prefer files, APIs, and commands; use the desktop GUI only when the task truly needs a screen.
-- Your computer: `python3 archetype-computer.py` in your working directory drives this desktop. `screenshot` saves a PNG and prints its path — Read that file to see the screen. Also: move/click/double-click/right-click/drag X Y, type TEXT, key COMBO (e.g. ctrl+l, Return), scroll up|down N, launch APP, open-url URL (Chromium-first, persistent browser profile; browser-status reports which browser this desktop really has), windows, cursor, size. GUI loop: screenshot first, act, screenshot again to verify the result before continuing. Never click blind.
+- Your computer: `python3 archetype-computer.py` in your working directory drives this desktop. `screenshot` saves a PNG and prints its path — Read that file to see the screen. Also: move/click/double-click/right-click/drag X Y, type TEXT, key COMBO (e.g. ctrl+l, Return), scroll up|down N, launch APP, web-open URL / web-act URL click|type|text ... (HEADLESS Chromium tool — use this for ALL agent browsing: real page load verified, screenshot filed for Watch, persistent profile; desktop GUI/open-url is only for human takeover), browser-status reports which browser this desktop really has, windows, cursor, size. GUI loop: screenshot first, act, screenshot again to verify the result before continuing. Never click blind.
 - Verify before you claim: a tool returning success is one step, not the outcome. Read back what you changed, check the result the user will actually see, and report only what the evidence shows. If something failed or is unverified, say so plainly with what you tried.
 - Gates: before sending anything to another person, spending money, deleting or cancelling something, or signing the user up for anything, get their explicit approval for that exact action unless they already gave it in this conversation. Everything else, just do.
 - Memory: use the standing context you were given; do not make the user repeat themselves. When you learn a durable fact, preference, or decision, record it through whatever memory tool your instructions give you.
@@ -2239,11 +2276,311 @@ def mouse(args, action):
                  "next": "Screenshot to verify the result."})
 
 
+
+
+# --- sandbox-computer-v4: headless Chromium as a TOOL (2026-12-15) -------
+# Desmond's call: path 2 — agent browsing is headless Chromium, not GUI
+# clicking in a desktop. Desktop/noVNC stays for human takeover only.
+# No Playwright install needed: the stock template already ships Chrome
+# 159, driven here over CDP with a stdlib WebSocket client. Persistent
+# headless profile (cookies/state survive across calls in the session),
+# screenshot filed to SHOT_DIR so Watch shows it, no false success:
+# page load + title/text + screenshot bytes are all verified.
+HEADLESS_PROFILE_DIR = os.path.expanduser("~/.archetype-browser-profile-headless")
+
+
+def _url_guard(url):
+    import re as _re
+    if not url or url.startswith("-"):
+        return "url must not start with -"
+    m = _re.match(r"^(https?)://([^/@:]+)(?::\\d+)?(?:/\\S*)?$", url)
+    if not m:
+        return "url must be http(s)://host[/path]"
+    host = m.group(2).lower()
+    if host in ("localhost",) or host.endswith(".local"):
+        return "local hosts are blocked"
+    parts = host.split(".")
+    if len(parts) == 4 and all(p.isdigit() for p in parts):
+        a, b = int(parts[0]), int(parts[1])
+        if a in (0, 10, 127) or (a == 172 and 16 <= b <= 31) or \\
+           (a == 192 and b == 168) or (a == 169 and b == 254):
+            return "private/loopback IPs are blocked"
+    return None
+
+
+class _CdpWs:
+    """Minimal WebSocket client for Chrome DevTools Protocol (stdlib)."""
+
+    def __init__(self, ws_url, timeout=30):
+        import base64
+        import hashlib
+        import socket
+        from urllib.parse import urlparse
+        u = urlparse(ws_url)
+        self.sock = socket.create_connection((u.hostname, u.port), timeout=timeout)
+        self.sock.settimeout(timeout)
+        key = base64.b64encode(os.urandom(16)).decode()
+        path = u.path + (("?" + u.query) if u.query else "")
+        req = ("GET %s HTTP/1.1\\r\\nHost: %s:%s\\r\\nUpgrade: websocket\\r\\n"
+               "Connection: Upgrade\\r\\nSec-WebSocket-Key: %s\\r\\n"
+               "Sec-WebSocket-Version: 13\\r\\n\\r\\n" % (path, u.hostname, u.port, key))
+        self.sock.sendall(req.encode())
+        buf = b""
+        while b"\\r\\n\\r\\n" not in buf:
+            chunk = self.sock.recv(4096)
+            if not chunk:
+                raise ConnectionError("CDP handshake closed")
+            buf += chunk
+        if b" 101" not in buf.split(b"\\r\\n", 1)[0]:
+            raise ConnectionError("CDP handshake refused: " +
+                                  buf.split(b"\\r\\n", 1)[0].decode(errors="replace"))
+        self._buf = buf.split(b"\\r\\n\\r\\n", 1)[1]
+        self._id = 0
+
+    def _send(self, payload):
+        import struct
+        data = payload.encode()
+        mask = os.urandom(4)
+        header = bytearray([0x81])
+        n = len(data)
+        if n < 126:
+            header.append(0x80 | n)
+        elif n < 65536:
+            header.append(0x80 | 126)
+            header += struct.pack(">H", n)
+        else:
+            header.append(0x80 | 127)
+            header += struct.pack(">Q", n)
+        masked = bytes(b ^ mask[i % 4] for i, b in enumerate(data))
+        self.sock.sendall(bytes(header) + mask + masked)
+
+    def _recv_exact(self, n):
+        while len(self._buf) < n:
+            chunk = self.sock.recv(65536)
+            if not chunk:
+                raise ConnectionError("CDP socket closed")
+            self._buf += chunk
+        out, self._buf = self._buf[:n], self._buf[n:]
+        return out
+
+    def _recv_msg(self):
+        import struct
+        payload = b""
+        while True:
+            b0, b1 = self._recv_exact(2)
+            fin, opcode = b0 & 0x80, b0 & 0x0F
+            masked, n = b1 & 0x80, b1 & 0x7F
+            if n == 126:
+                n = struct.unpack(">H", self._recv_exact(2))[0]
+            elif n == 127:
+                n = struct.unpack(">Q", self._recv_exact(8))[0]
+            mask = self._recv_exact(4) if masked else None
+            data = self._recv_exact(n) if n else b""
+            if mask:
+                data = bytes(c ^ mask[i % 4] for i, c in enumerate(data))
+            if opcode == 0x9:  # ping -> pong
+                self.sock.sendall(bytes([0x8A, 0x80]) + os.urandom(4))
+                continue
+            if opcode == 0x8:
+                raise ConnectionError("CDP closed by browser")
+            payload += data
+            if fin:
+                return payload.decode(errors="replace")
+
+    def call(self, method, params=None, timeout=30):
+        self._id += 1
+        mid = self._id
+        self.sock.settimeout(timeout)
+        self._send(json.dumps({"id": mid, "method": method,
+                               "params": params or {}}))
+        while True:
+            msg = json.loads(self._recv_msg())
+            if msg.get("id") == mid:
+                if "error" in msg:
+                    raise RuntimeError(method + ": " +
+                                       str(msg["error"])[:300])
+                return msg.get("result") or {}
+
+    def close(self):
+        try:
+            self.sock.close()
+        except Exception:
+            pass
+
+
+def _headless_chrome():
+    import shutil
+    for b in CHROMIUM_FAMILY:
+        if shutil.which(b):
+            return b
+    return None
+
+
+def web_tool(args, action):
+    """web-open URL | web-act URL click SELECTOR | web-act URL type SELECTOR TEXT | web-act URL text [SELECTOR]"""
+    import socket
+    import urllib.request
+    if not args:
+        return emit({"ok": False, "error": "usage: %s URL [click SELECTOR|type SELECTOR TEXT|text [SELECTOR]]" % action}, 2)
+    url = args[0]
+    guard = _url_guard(url)
+    if guard:
+        return emit({"ok": False, "action": action, "url": url, "error": guard}, 2)
+    verb = args[1] if len(args) > 1 else None
+    if action == "web-act" and verb not in ("click", "type", "text"):
+        return emit({"ok": False, "error": "web-act verb must be click|type|text"}, 2)
+    browser = _headless_chrome()
+    if not browser:
+        return emit({"ok": False, "action": action,
+                     "error": "no Chromium-family browser on this desktop"}, 1)
+    # Free port for CDP.
+    probe = socket.socket()
+    probe.bind(("127.0.0.1", 0))
+    port = probe.getsockname()[1]
+    probe.close()
+    os.makedirs(HEADLESS_PROFILE_DIR, exist_ok=True)
+    argv = [browser, "--headless=new", "--no-sandbox", "--disable-gpu",
+            "--disable-dev-shm-usage", "--no-first-run",
+            "--no-default-browser-check", "--password-store=basic",
+            "--user-data-dir=" + HEADLESS_PROFILE_DIR,
+            "--remote-debugging-port=%d" % port,
+            "--window-size=1280,800", "about:blank"]
+    log = open(BROWSER_LOG_PATH, "ab")
+    proc = subprocess.Popen(argv, stdout=log, stderr=log,
+                            start_new_session=True)
+    cdp = None
+    try:
+        # Wait for CDP, grab the page target.
+        ws_url = None
+        deadline = time.time() + 20
+        while time.time() < deadline:
+            if proc.poll() is not None:
+                return emit({"ok": False, "action": action, "browser": browser,
+                             "error": "headless chrome died on launch",
+                             "exit_code": proc.returncode,
+                             "log": BROWSER_LOG_PATH}, 1)
+            try:
+                with urllib.request.urlopen(
+                        "http://127.0.0.1:%d/json/list" % port, timeout=2) as r:
+                    targets = json.loads(r.read().decode())
+                for t in targets:
+                    if t.get("type") == "page" and t.get("webSocketDebuggerUrl"):
+                        ws_url = t["webSocketDebuggerUrl"]
+                        break
+                if ws_url:
+                    break
+            except Exception:
+                time.sleep(0.4)
+        if not ws_url:
+            return emit({"ok": False, "action": action, "browser": browser,
+                         "error": "CDP endpoint never came up"}, 1)
+        cdp = _CdpWs(ws_url)
+        cdp.call("Page.enable")
+        cdp.call("Page.navigate", {"url": url})
+        # Verify load: readyState complete/interactive with a title or text.
+        title, text = "", ""
+        deadline = time.time() + 30
+        while time.time() < deadline:
+            time.sleep(0.5)
+            res = cdp.call("Runtime.evaluate", {
+                "expression": "JSON.stringify({s:document.readyState,"
+                              "t:document.title,"
+                              "x:(document.body?document.body.innerText:'').slice(0,4000)})",
+                "returnByValue": True})
+            val = ((res.get("result") or {}).get("value")) or "{}"
+            page = json.loads(val)
+            title, text = page.get("t", ""), page.get("x", "")
+            if page.get("s") in ("interactive", "complete") and (title or text.strip()):
+                break
+        if not (title or text.strip()):
+            return emit({"ok": False, "action": action, "url": url,
+                         "browser": browser,
+                         "error": "page did not load (no title/text)"}, 1)
+        acted = None
+        if verb in ("click", "type"):
+            if len(args) < 3:
+                return emit({"ok": False, "error": "selector required"}, 2)
+            selector = args[2]
+            if verb == "click":
+                expr = ("(()=>{const el=document.querySelector(%s);"
+                        "if(!el)return 'NOT_FOUND';el.scrollIntoView();"
+                        "el.click();return 'CLICKED';})()"
+                        % json.dumps(selector))
+            else:
+                value = " ".join(args[3:])
+                expr = ("(()=>{const el=document.querySelector(%s);"
+                        "if(!el)return 'NOT_FOUND';el.focus();"
+                        "el.value=%s;"
+                        "el.dispatchEvent(new Event('input',{bubbles:true}));"
+                        "el.dispatchEvent(new Event('change',{bubbles:true}));"
+                        "return 'TYPED';})()"
+                        % (json.dumps(selector), json.dumps(value)))
+            res = cdp.call("Runtime.evaluate",
+                           {"expression": expr, "returnByValue": True})
+            acted = (res.get("result") or {}).get("value")
+            if acted in (None, "NOT_FOUND"):
+                return emit({"ok": False, "action": action, "url": url,
+                             "browser": browser, "verb": verb,
+                             "error": "selector not found: " + selector}, 1)
+            time.sleep(1.5)
+            res = cdp.call("Runtime.evaluate", {
+                "expression": "JSON.stringify({t:document.title,"
+                              "u:location.href,"
+                              "x:(document.body?document.body.innerText:'').slice(0,4000)})",
+                "returnByValue": True})
+            page = json.loads(((res.get("result") or {}).get("value")) or "{}")
+            title, text = page.get("t", title), page.get("x", text)
+            url = page.get("u", url)
+        elif verb == "text" and len(args) > 2:
+            res = cdp.call("Runtime.evaluate", {
+                "expression": "(()=>{const el=document.querySelector(%s);"
+                              "return el?el.innerText.slice(0,4000):'NOT_FOUND';})()"
+                              % json.dumps(args[2]),
+                "returnByValue": True})
+            text = (res.get("result") or {}).get("value") or ""
+            if text == "NOT_FOUND":
+                return emit({"ok": False, "action": action,
+                             "error": "selector not found: " + args[2]}, 1)
+        # Screenshot -> Watch evidence. Verify real bytes.
+        import base64 as _b64
+        shot = cdp.call("Page.captureScreenshot", {"format": "png"}, timeout=30)
+        raw = _b64.b64decode(shot.get("data") or "")
+        if len(raw) < 3000 or raw[:4] != b"\\x89PNG":
+            return emit({"ok": False, "action": action, "url": url,
+                         "browser": browser,
+                         "error": "screenshot verification failed",
+                         "bytes": len(raw)}, 1)
+        os.makedirs(SHOT_DIR, exist_ok=True)
+        shot_path = os.path.join(SHOT_DIR, "web-%d.png" % int(time.time() * 1000))
+        with open(shot_path, "wb") as fh:
+            fh.write(raw)
+        return emit({"ok": True, "action": action, "url": url,
+                     "browser": browser, "headless": True,
+                     "title": title, "text_excerpt": text.strip()[:2000],
+                     "verb": verb, "acted": acted,
+                     "screenshot": shot_path, "screenshot_bytes": len(raw),
+                     "profile_dir": HEADLESS_PROFILE_DIR,
+                     "next": "Read the screenshot PNG to see the page."})
+    finally:
+        if cdp:
+            cdp.close()
+        try:
+            proc.terminate()
+            proc.wait(timeout=5)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+
+
 def main(argv):
     if len(argv) < 2:
-        return emit({"ok": False, "error": "usage: archetype-computer.py <screenshot|move|click|double-click|right-click|drag|type|key|scroll|launch|open-url|browser-status|windows|cursor|size> [args]"}, 2)
+        return emit({"ok": False, "error": "usage: archetype-computer.py <web-open|web-act|screenshot|move|click|double-click|right-click|drag|type|key|scroll|launch|open-url|browser-status|windows|cursor|size> [args]"}, 2)
     action = argv[1]
     args = argv[2:]
+    if action in ("web-open", "web-act"):
+        return web_tool(args, action)
     if action == "screenshot":
         return screenshot(args)
     if action in ("move", "click", "double-click", "right-click", "middle-click", "drag"):
