@@ -100,6 +100,7 @@ def main():
     print("case4 ok: web-open URL guard blocks private/file/dash schemes")
     leg2_server_tests()
     battery_tests()
+    high1_tests()
     print("ALL BROWSER CLI TESTS PASS")
 
 
@@ -422,6 +423,281 @@ def battery_tests():
                           "verb": "profile-state"}, headers=headers)
     assert r.status_code != 400, r.text
     print("battery case3+4 ok: guard=400, verb params validated, text not echoed")
+
+
+# --- HIGH-1 (2026-12-15): session browser policy enforcement -------
+# Reading open, acting allowlisted, sign-in typing human-only,
+# safe default deny, strengthened guard, false-success wins.
+def high1_tests():
+    ns = _cli_namespace()
+    # Unit: matching + denial precedence.
+    assert ns["_host_matches"]("app.example.com", ["*.example.com"])
+    assert ns["_host_matches"]("deep.app.example.com", ["*.example.com"])
+    assert not ns["_host_matches"]("example.com", ["*.example.com"])
+    assert not ns["_host_matches"]("badexample.com", ["*.example.com"])
+    assert not ns["_host_matches"]("example.com.evil.com", ["*.example.com"])
+    assert ns["_host_matches"]("example.com", ["example.com"])
+    policy = {"act_hosts": ["example.com", "*.example.com"],
+              "sign_in_hosts": ["login.example.com", "example.com"]}
+    code, _ = ns["_act_denial"]("example.com", "type", policy)
+    assert code == "SIGN_IN_HUMAN_ONLY", code  # even when actlisted
+    assert ns["_act_denial"]("example.com", "click", policy) is None
+    assert ns["_act_denial"]("other.com", "text",
+                             {"act_hosts": [], "sign_in_hosts": []}) is None
+    code, msg = ns["_act_denial"]("other.com", "click",
+                                  {"act_hosts": [], "sign_in_hosts": []})
+    assert code == "HOST_NOT_ALLOWLISTED" and "Do not retry" in msg
+    # Unit: guard forms.
+    for bad in ("http://example.com/", "https://2130706433/",
+                "https://0x7f000001/", "https://0177.0.0.1/",
+                "https://127.1/", "https://100.64.0.1/",
+                "https://224.0.0.1/", "https://192.0.2.1/",
+                "https://user:pass@example.com/",
+                "https://foo.internal/", "https://example/",
+                "https://[::1]/", "https://exa_mple.com/"):
+        assert ns["_url_guard"](bad), bad
+    assert ns["_url_guard"]("https://example.com/path?q=1") is None
+    assert ns["_url_guard"]("https://8.8.8.8/") is None
+    assert server._browser_check_url_error("https://2130706433/")
+    assert server._browser_check_url_error("https://100.64.0.1/")
+    assert server._browser_check_url_error("https://example.com") is None
+    # Unit: resolved-private blocked, resolver error defers to Chrome.
+    fake_private = lambda h, port, proto=0: [(2, 1, 6, "", ("10.0.0.5", 443))]
+    fake_public = lambda h, port, proto=0: [(2, 1, 6, "", ("93.184.216.34", 443))]
+    def fake_boom(h, port, proto=0):
+        raise OSError("no dns")
+    assert ns["_resolved_public"]("example.com", fake_private) is False
+    assert ns["_resolved_public"]("example.com", fake_public) is True
+    assert ns["_resolved_public"]("example.com", fake_boom) is True
+    # Unit: HTTP status from CDP events; blank-unsettled rule.
+    events = [
+        {"method": "Network.responseReceived",
+         "params": {"type": "Document", "response": {"status": 301}}},
+        {"method": "Network.responseReceived",
+         "params": {"type": "XHR", "response": {"status": 500}}},
+        {"method": "Network.responseReceived",
+         "params": {"type": "Document", "response": {"status": 404}}},
+    ]
+    assert ns["_document_http_status"](events) == 404
+    assert ns["_document_http_status"](events, since=3) is None
+    assert ns["_document_http_status"]([]) is None
+    assert ns["_blank_unsettled"](False, "") is True
+    assert ns["_blank_unsettled"](False, "  ") is True
+    assert ns["_blank_unsettled"](True, "") is False
+    assert ns["_blank_unsettled"](False, "hello") is False
+    print("high1 case1 ok: match/denial precedence, guard forms, DNS, status, blank")
+
+    # Server: policy normalization + validation.
+    assert server._normalize_browser_policy(None) == {
+        "act_hosts": [], "sign_in_hosts": []}
+    assert server._normalize_browser_policy(
+        {"act_hosts": ["*.Example.COM.", "example.com", "example.com"],
+         "sign_in_hosts": ["login.example.com"]}) == {
+        "act_hosts": ["*.example.com", "example.com"],
+        "sign_in_hosts": ["login.example.com"]}
+    for bad_policy in ({"act_hosts": ["localhost"]},
+                       {"act_hosts": ["*.com"]},
+                       {"act_hosts": ["https://example.com"]},
+                       {"act_hosts": ["10.0.0.1"]},
+                       {"act_hosts": ["*"]},
+                       {"sign_in_hosts": ["foo.local"]},
+                       {"act_hosts": ["example.com"] * 65}):
+        try:
+            server._normalize_browser_policy(bad_policy)
+            raise AssertionError(bad_policy)
+        except ValueError:
+            pass
+    # Server: policy file write + chmod 444.
+    writes, commands = {}, []
+    class _Files:
+        def write(self, path, data):
+            writes[path] = data
+    class _Commands:
+        def run(self, cmd, timeout=30, **kw):
+            commands.append(cmd)
+            return type("R", (), {"exit_code": 0, "stdout": "",
+                                  "stderr": ""})()
+    class _Desktop:
+        files = _Files()
+        commands = _Commands()
+        sandbox_id = "sb-high1"
+        def kill(self):
+            pass
+    server._write_browser_policy(
+        _Desktop(), {"act_hosts": ["example.com"], "sign_in_hosts": []})
+    written = json.loads(writes[server.BROWSER_POLICY_PATH])
+    assert written == {"version": 1, "act_hosts": ["example.com"],
+                       "sign_in_hosts": []}, written
+    assert any("chmod 444" in c for c in commands), commands
+    print("high1 case2 ok: policy normalization, invalid rejected, file+chmod")
+
+    # Endpoints: bad policy is a 400 at create time (secret-gated).
+    os.environ["APP_SECRET"] = "high1-test-secret"
+    os.environ["E2B_API_KEY"] = "dummy-e2b-key"
+    os.environ["ANTHROPIC_API_KEY"] = "dummy-anthropic-key"
+    from fastapi.testclient import TestClient
+    client = TestClient(server.app)
+    headers = {"x-app-secret": "high1-test-secret"}
+    r = client.post("/api/session", headers=headers, json={
+        "browser_policy": {"act_hosts": ["localhost"]}})
+    assert r.status_code == 400, r.text
+    r = client.post("/api/runtime-session", headers=headers, json={
+        "app_url": "https://app.example.com", "run_token": "t",
+        "objective": "x", "organization_id": "org1",
+        "browser_policy": {"sign_in_hosts": ["*.com"]}})
+    assert r.status_code == 400, r.text
+    r = client.post("/api/desktop/browser-check", headers=headers, json={
+        "url": "https://2130706433/", "mode": "headless"})
+    assert r.status_code == 400, r.text
+    assert "HOST_NOT_ALLOWLISTED" in server.ARCHETYPE_HARNESS_PROMPT
+    assert "SIGN_IN_HUMAN_ONLY" in server.ARCHETYPE_HARNESS_PROMPT
+    print("high1 case3 ok: create-time policy 400s, harness prompt gate")
+
+    # Browser-check policy: synthesized for explicit verb, supplied
+    # policy respected exactly. Fake desktop + fake CLI verdicts.
+    class _CheckDesktop(_Desktop):
+        def __init__(self):
+            self.files = _Files()
+            self.commands = self
+        def run(self, cmd, timeout=30, **kw):
+            commands.append(cmd)
+            if "archetype-browser-profile-headless" in cmd:
+                out = "HEADLESS_PROFILE_PRESENT"
+            elif "web-act" in cmd:
+                out = json.dumps({"ok": True, "action": "web-act",
+                                  "verb": "click", "elapsed_ms": 5})
+            elif "web-open" in cmd:
+                out = json.dumps({"ok": True, "action": "web-open",
+                                  "elapsed_ms": 5})
+            else:
+                out = json.dumps({"ok": True})
+            return type("R", (), {"exit_code": 0, "stdout": out,
+                                  "stderr": ""})()
+    real_create = server._create_desktop
+    server._create_desktop = lambda metadata=None: _CheckDesktop()
+    try:
+        writes.clear()
+        out = server._browser_check(
+            "https://example.com/", mode="headless", verb="click",
+            selector="a")
+        assert out["ok"] is True, out
+        assert json.loads(writes[server.BROWSER_POLICY_PATH])[
+            "act_hosts"] == ["example.com"], writes
+        writes.clear()
+        server._browser_check(
+            "https://example.com/", mode="headless", verb="click",
+            selector="a",
+            browser_policy={"act_hosts": [], "sign_in_hosts": []})
+        assert json.loads(writes[server.BROWSER_POLICY_PATH])[
+            "act_hosts"] == [], writes
+        writes.clear()
+        server._browser_check("https://example.com/", mode="headless")
+        assert json.loads(writes[server.BROWSER_POLICY_PATH])[
+            "act_hosts"] == [], writes
+    finally:
+        server._create_desktop = real_create
+    print("high1 case4 ok: browser-check policy synthesis/respect/default")
+
+    # Audit: denial code recorded, typed text never.
+    desktop = _Leg2Desktop({})
+    session = _leg2_session(desktop)
+    _web_pair(session, "h1",
+              'python3 archetype-computer.py web-act '
+              '"https://example.com/login" type "#pw" hunter2secret',
+              json.dumps({"ok": False, "action": "web-act",
+                          "url": "https://example.com/login",
+                          "verb": "type", "elapsed_ms": 3,
+                          "error_code": "SIGN_IN_HUMAN_ONLY",
+                          "error": "sign-in is human-only"}))
+    audit = session["events"][2]
+    assert audit["denied"] == "SIGN_IN_HUMAN_ONLY", audit
+    assert "hunter2secret" not in json.dumps(audit), audit
+    print("high1 case5 ok: audit carries denial code only")
+
+    # Gate refresh: resumed/recovered sandbox gets current CLI +
+    # policy restored from the registry descriptor.
+    writes.clear(); commands.clear()
+    class _RefreshFiles:
+        def read(self, path):
+            return json.dumps({"browser_policy": {
+                "act_hosts": ["example.com"], "sign_in_hosts": []}})
+        def write(self, path, data):
+            writes[path] = data
+    class _RefreshDesktop:
+        files = _RefreshFiles()
+        commands = _Commands()
+    refresh_session = {"id": "refresh-1", "_desktop": _RefreshDesktop(),
+                       "_browser_policy": {"act_hosts": [],
+                                           "sign_in_hosts": []}}
+    server._refresh_sandbox_browser_gate(refresh_session)
+    assert writes[server.COMPUTER_CLI_PATH] == server.COMPUTER_CLI_PY
+    assert json.loads(writes[server.BROWSER_POLICY_PATH])[
+        "act_hosts"] == ["example.com"], writes
+    assert refresh_session["_browser_policy"]["act_hosts"] == ["example.com"]
+    print("high1 case5b ok: gate refresh rewrites CLI + restored policy")
+
+    # CLI subprocess: real policy file in HOME gates before Chrome.
+    tmp = tempfile.mkdtemp(prefix="browser-policy-test-")
+    bindir = os.path.join(tmp, "bin")
+    home = os.path.join(tmp, "home")
+    os.makedirs(bindir)
+    os.makedirs(home)
+    cli_path = os.path.join(tmp, "archetype-computer.py")
+    with open(cli_path, "w") as fh:
+        fh.write(server.COMPUTER_CLI_PY)
+    # Chrome that dies on launch: passing the gate surfaces as a
+    # launch failure, never as a policy denial.
+    write_exe(os.path.join(bindir, "google-chrome-stable"),
+              "#!/bin/sh\nexit 1\n")
+    env = dict(os.environ, PATH=bindir + ":/usr/bin:/bin", HOME=home)
+    policy_path = os.path.join(home, ".archetype-browser-policy.json")
+
+    def set_policy(obj):
+        if obj is None:
+            if os.path.exists(policy_path):
+                os.remove(policy_path)
+        else:
+            with open(policy_path, "w") as fh:
+                fh.write(obj if isinstance(obj, str) else json.dumps(obj))
+
+    # No policy: act denied, text read passes the gate.
+    set_policy(None)
+    code, out = run_cli(cli_path, env, "web-act",
+                        "https://example.com/", "click", "a")
+    assert code == 2 and out["error_code"] == "HOST_NOT_ALLOWLISTED", out
+    assert isinstance(out.get("elapsed_ms"), int), out
+    code, out = run_cli(cli_path, env, "web-act",
+                        "https://example.com/", "text", "h1")
+    assert out.get("error_code") != "HOST_NOT_ALLOWLISTED", out
+    # web-open cannot smuggle a verb.
+    code, out = run_cli(cli_path, env, "web-open",
+                        "https://example.com/", "click", "a")
+    assert code == 2 and out["ok"] is False, out
+    # Corrupt policy: still deny (safe default).
+    set_policy("{not json")
+    code, out = run_cli(cli_path, env, "web-act",
+                        "https://example.com/", "click", "a")
+    assert out["error_code"] == "HOST_NOT_ALLOWLISTED", out
+    # Allowlisted + sign-in listed: click passes gate, type denied.
+    set_policy({"act_hosts": ["example.com"],
+                "sign_in_hosts": ["example.com"]})
+    code, out = run_cli(cli_path, env, "web-act",
+                        "https://example.com/", "type", "#pw", "hunter2secret")
+    assert code == 2 and out["error_code"] == "SIGN_IN_HUMAN_ONLY", out
+    assert "hunter2secret" not in json.dumps(out), out
+    code, out = run_cli(cli_path, env, "web-act",
+                        "https://example.com/", "click", "a")
+    assert out.get("error_code") not in (
+        "HOST_NOT_ALLOWLISTED", "SIGN_IN_HUMAN_ONLY"), out
+    # Wildcard: subdomains only.
+    set_policy({"act_hosts": ["*.example.com"], "sign_in_hosts": []})
+    code, out = run_cli(cli_path, env, "web-act",
+                        "https://example.com/", "click", "a")
+    assert out["error_code"] == "HOST_NOT_ALLOWLISTED", out
+    code, out = run_cli(cli_path, env, "web-act",
+                        "https://app.example.com/", "click", "a")
+    assert out.get("error_code") != "HOST_NOT_ALLOWLISTED", out
+    print("high1 case6 ok: CLI file gate deny/allow/sign-in/wildcard/read")
 
 
 if __name__ == "__main__":
