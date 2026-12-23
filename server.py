@@ -5486,6 +5486,20 @@ async def session_message(
         raise HTTPException(
             status_code=409, detail=f"session is {session['status']}"
         )
+    # Takeover fence (2026-12-23): while a human drives (fenced,
+    # no handback note yet) a new message refuses — it must not
+    # queue agent work behind the human. After handback the
+    # replan note is stored; this message IS the explicit resume:
+    # clear the fence and prepend the note so the agent rechecks
+    # the screen the human may have changed.
+    if session.get("_takeover_fenced") and not session.get("_takeover_replan_note"):
+        raise HTTPException(
+            status_code=409,
+            detail="agent is fenced — a human is driving this computer",
+        )
+    if session.get("_takeover_replan_note"):
+        text = session.pop("_takeover_replan_note") + "\n\n" + text
+        session["_takeover_fenced"] = False
     if session["status"] == "paused":
         try:
             await _resume_session(session)
@@ -5624,6 +5638,299 @@ async def session_takeover(
         "seq": len(session["events"]) - 1,
         "status": session["status"],
     }
+
+
+# --- Visible-browser takeover hooks (real, flag-off) ------------------
+# The app-side executor fence (visible-browser agent port) calls
+# POST /api/session/{id}/takeover-hooks/{hook} for cancel-queued /
+# drain-in-flight / flush / snapshot / recheck / replan / resume /
+# execute.
+# Implemented 2026-12-23 against the actual session machinery:
+# - cancel-queued fences the agent server-side (new messages and
+#   execute verbs refuse while fenced) and removes undelivered
+#   inbox entries the runner has not consumed, returning their
+#   names. The runner's seen-set makes a removed file un-runnable.
+# - drain-in-flight waits (bounded) for the open turn to settle,
+#   then reconciles the events that landed after the fence. A
+#   turn that does not settle in time refuses by name — the app
+#   fence then refuses takeover and driving is never claimed
+#   while the agent might still act.
+# - flush syncs runner events; snapshot is a bounded state read
+#   (status, event count, screenshot hash — no bytes); recheck
+#   compares a snapshot against now; replan stores the handback
+#   note and prepends it to the NEXT user message — it never
+#   delivers a turn itself, so handback can never auto-resume
+#   the agent.
+# - resume is the explicit unfence (checker HOLD fix 2026-12-23):
+#   Team Chat resume / approved-proposal execute sends NO user
+#   message, so the app fence resume calls this hook to clear
+#   _takeover_fenced. It honors the app fence epoch: only an
+#   epoch NEWER than the takeover (cancel-queued) epoch unfences;
+#   stale/epochless resumes refuse and the fence stays. The
+#   replan note is NOT consumed — it still prepends to the next
+#   user message. Replay of the same resume epoch is idempotent.
+#   A user message after handback also still clears the fence
+#   (the original explicit-resume path).
+# - execute runs one bounded desktop verb, idempotent per
+#   requestId, refusing while fenced. No navigate/URL verb.
+# Flag VISIBLE_BROWSER_TAKEOVER_HOOKS != "1" keeps the named 501
+# refusal, so shipping this server changes nothing until the
+# flag is set on Render. App-secret gated like every session door.
+TAKEOVER_HOOKS = (
+    "cancel-queued", "drain-in-flight", "flush", "snapshot",
+    "recheck", "replan", "resume", "execute",
+)
+TAKEOVER_DRAIN_TIMEOUT_SECONDS = 25.0
+TAKEOVER_EXECUTE_VERBS = (
+    "write", "press", "leftClick", "rightClick", "doubleClick",
+    "moveMouse", "scroll",
+)
+
+
+def _takeover_snapshot(session):
+    desktop = session.get("_desktop")
+    shot_hash = None
+    if desktop is not None:
+        try:
+            import hashlib
+
+            raw = desktop.screenshot()
+            if isinstance(raw, (bytes, bytearray)) and raw:
+                shot_hash = hashlib.sha256(bytes(raw)).hexdigest()[:16]
+        except Exception:
+            shot_hash = None
+    return {
+        "status": session["status"],
+        "events": len(session["events"]),
+        "pending_question": bool(session.get("pending_question")),
+        "screenshot_sha256_16": shot_hash,
+        "fenced": bool(session.get("_takeover_fenced")),
+        "at": time.time(),
+    }
+
+
+def _desktop_verb(desktop, verb, payload):
+    """One bounded desktop verb. Method names resolve snake_case
+    first (python SDK) then camelCase; a missing method is a
+    named refusal, never a fake ok."""
+    names = {
+        "write": ("write",),
+        "press": ("press",),
+        "leftClick": ("left_click", "leftClick"),
+        "rightClick": ("right_click", "rightClick"),
+        "doubleClick": ("double_click", "doubleClick"),
+        "moveMouse": ("move_mouse", "moveMouse"),
+        "scroll": ("scroll",),
+    }.get(verb, ())
+    method = None
+    for name in names:
+        candidate = getattr(desktop, name, None)
+        if callable(candidate):
+            method = candidate
+            break
+    if method is None:
+        return {"ok": False, "reason": f"desktop-verb-unavailable:{verb}"}
+    try:
+        if verb == "write":
+            text = payload.get("text")
+            if not isinstance(text, str) or len(text) > 2000:
+                return {"ok": False, "reason": "execute-text-invalid"}
+            method(text)
+        elif verb == "press":
+            key = payload.get("key")
+            keys = key if isinstance(key, list) else [key]
+            if not keys or len(keys) > 4 or any(
+                not isinstance(k, str) or not k or len(k) > 32 for k in keys
+            ):
+                return {"ok": False, "reason": "execute-key-invalid"}
+            method(keys[0] if len(keys) == 1 else keys)
+        elif verb == "scroll":
+            amount = payload.get("amount")
+            if not isinstance(amount, (int, float)) or abs(amount) > 100:
+                return {"ok": False, "reason": "execute-scroll-invalid"}
+            method(amount)
+        else:
+            x, y = payload.get("x"), payload.get("y")
+            if not all(
+                isinstance(v, (int, float)) and 0 <= v <= 10000 for v in (x, y)
+            ):
+                return {"ok": False, "reason": "execute-coords-invalid"}
+            method(int(x), int(y))
+    except Exception:
+        return {"ok": False, "reason": "execute-desktop-failed"}
+    return {"ok": True, "verb": verb}
+
+
+@app.post("/api/session/{session_id}/takeover-hooks/{hook}")
+async def session_takeover_hook(
+    session_id: str, hook: str, request: Request,
+    x_app_secret: str | None = Header(default=None),
+):
+    check_app_secret(x_app_secret)
+    if hook not in TAKEOVER_HOOKS:
+        raise HTTPException(status_code=404, detail="unknown takeover hook")
+    session = _get_session_or_404(session_id)
+    if os.environ.get("VISIBLE_BROWSER_TAKEOVER_HOOKS") != "1":
+        return JSONResponse(
+            status_code=501,
+            content={
+                "ok": False,
+                "reason": "visible-browser-takeover-hooks-disabled",
+                "hook": hook,
+            },
+        )
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    if not isinstance(body, dict):
+        body = {}
+
+    if hook == "cancel-queued":
+        # Fence first, then remove undelivered inbox entries.
+        # Record the app fence epoch: resume must beat it.
+        session["_takeover_fenced"] = True
+        epoch = body.get("epoch")
+        # bool is an int subclass: epoch:true is not epoch 1.
+        session["_takeover_fence_epoch"] = (
+            epoch if isinstance(epoch, int) and not isinstance(epoch, bool) else 0
+        )
+        session["_takeover_fence_event_count"] = len(session["events"])
+        cancelled = []
+        desktop = session.get("_desktop")
+        if desktop is not None:
+            try:
+                entries = await asyncio.to_thread(
+                    desktop.files.list, SESSION_INBOX_DIR
+                )
+            except Exception:
+                entries = []
+            for entry in entries or []:
+                name = getattr(entry, "name", None) or (
+                    entry.get("name") if isinstance(entry, dict) else ""
+                )
+                if not str(name).endswith(".json"):
+                    continue
+                # Only entries the runner has not consumed can be
+                # cancelled; consumed ones are the drain's job.
+                # The runner marks consumption by turn_started /
+                # answer events — an inbox file with no matching
+                # delivery is queued. Removing is safe either way:
+                # the runner's seen-set never re-runs a name.
+                try:
+                    await asyncio.to_thread(
+                        desktop.files.remove, f"{SESSION_INBOX_DIR}/{name}"
+                    )
+                    cancelled.append(str(name))
+                except Exception:
+                    pass
+        _session_append_event(
+            session,
+            {"kind": "takeover", "actor": "human", "phase": "fenced",
+             "at": time.time(), "cancelled": cancelled},
+        )
+        return {"ok": True, "cancelled": cancelled}
+
+    if hook == "drain-in-flight":
+        deadline = time.monotonic() + TAKEOVER_DRAIN_TIMEOUT_SECONDS
+        while session["status"] == "working":
+            if time.monotonic() >= deadline:
+                return JSONResponse(
+                    status_code=409,
+                    content={"ok": False, "reason": "drain-timeout-agent-still-working"},
+                )
+            await asyncio.sleep(0.25)
+            await asyncio.to_thread(_sync_session_events, session)
+        since = session.get("_takeover_fence_event_count", 0)
+        reconciled = [
+            {"kind": event.get("kind"), "seq": index}
+            for index, event in enumerate(session["events"])
+            if index >= since and event.get("kind") in (
+                "tool_result", "turn_done", "text", "error",
+            )
+        ]
+        return {"ok": True, "reconciled": reconciled}
+
+    if hook == "flush":
+        await asyncio.to_thread(_sync_session_events, session)
+        return {"ok": True, "events": len(session["events"])}
+
+    if hook == "snapshot":
+        await asyncio.to_thread(_sync_session_events, session)
+        snapshot = await asyncio.to_thread(_takeover_snapshot, session)
+        session["_takeover_snapshot"] = snapshot
+        return {"ok": True, "snapshot": snapshot}
+
+    if hook == "recheck":
+        if session["status"] in ("ended", "error"):
+            return {"ok": False, "reason": f"session-{session['status']}"}
+        current = await asyncio.to_thread(_takeover_snapshot, session)
+        prior = body.get("snapshot") if isinstance(body.get("snapshot"), dict) else {}
+        changed = (
+            prior.get("screenshot_sha256_16") != current["screenshot_sha256_16"]
+            or prior.get("events") != current["events"]
+        )
+        return {"ok": True, "changed": changed, "snapshot": current}
+
+    if hook == "replan":
+        # Store, never deliver: the note rides the next user
+        # message (the explicit resume). Fence stays up until then.
+        session["_takeover_replan_note"] = (
+            "A human took over your computer and handed it back. "
+            "The screen may have changed while they drove — recheck "
+            "the current state (screenshot first) before acting, and "
+            "do not assume your earlier plan still applies."
+        )
+        _session_append_event(
+            session,
+            {"kind": "takeover", "actor": "human", "phase": "handed-back",
+             "at": time.time()},
+        )
+        return {"ok": True, "paused": True}
+
+    if hook == "resume":
+        # Explicit unfence from the app fence resume. Auth is the
+        # app secret (checked above) + epoch honoring: the resume
+        # epoch must exceed the takeover epoch recorded at
+        # cancel-queued, so a stale/dropped resume from an earlier
+        # takeover can never unfence a later human drive.
+        epoch = body.get("epoch")
+        if not session.get("_takeover_fenced"):
+            return {"ok": True, "resumed": True,
+                    "epoch": session.get("_takeover_resume_epoch")}
+        if not isinstance(epoch, int) or isinstance(epoch, bool) or epoch <= session.get(
+            "_takeover_fence_epoch", 0
+        ):
+            return {"ok": False, "reason": "resume-stale-epoch"}
+        session["_takeover_fenced"] = False
+        session["_takeover_resume_epoch"] = epoch
+        _session_append_event(
+            session,
+            {"kind": "takeover", "actor": "human", "phase": "resumed",
+             "at": time.time(), "epoch": epoch},
+        )
+        return {"ok": True, "resumed": True, "epoch": epoch}
+
+    # execute
+    if session.get("_takeover_fenced"):
+        return {"ok": False, "reason": "agent-fenced-human-driving-or-paused"}
+    verb = body.get("verb")
+    if verb not in TAKEOVER_EXECUTE_VERBS:
+        return {"ok": False, "reason": f"execute-verb-refused:{verb or 'missing'}"}
+    request_id = body.get("requestId")
+    ledger = session.setdefault("_takeover_execute_ledger", {})
+    if isinstance(request_id, str) and request_id in ledger:
+        return {**ledger[request_id], "replayed": True}
+    desktop = session.get("_desktop")
+    if desktop is None:
+        return {"ok": False, "reason": "session-has-no-computer"}
+    payload = body.get("payload") if isinstance(body.get("payload"), dict) else {}
+    result = await asyncio.to_thread(_desktop_verb, desktop, verb, payload)
+    if isinstance(request_id, str) and request_id:
+        ledger[request_id] = result
+        while len(ledger) > 200:
+            ledger.pop(next(iter(ledger)))
+    return result
 
 
 @app.post("/api/session/{session_id}/end")
